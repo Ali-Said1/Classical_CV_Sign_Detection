@@ -1,9 +1,15 @@
 # conda env create -f requirements.yml
 # conda activate classical-cv-sign-detection
+# conda env update -f requirements.yml --prune
 name: classical-cv-sign-detection
 channels:
   - conda-forge
   - defaults
 dependencies:
   - python=3.13
-
+  - pip
+  - opencv
+  - matplotlib
+  - pandas
+  - numpy
+  - ipywidgets
