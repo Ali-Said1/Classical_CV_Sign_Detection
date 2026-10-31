@@ -36,13 +36,14 @@ class GlareRemover:
     """
     Image preprocessing pipeline for glare / overexposed traffic sign crops:
       1. 5x5 selective crosshair despiking + exact 5-pixel '+' flare center detection.
-      2. Log-headroom transformation H(L) that undoes multiplicative highlight compression
-         near L -> 255 so sign edges have uniform amplitude across all glare terraces.
-      3. Radial disc step leveling around detected '+' flare centers (eliminating circular
-         steps even where they cross dark sign digits/borders).
-      4. Gradient-domain step removal (Log-Headroom + isolated 1-pixel binary disc steps)
-         and Poisson DCT reconstruction.
-      5. Adaptive drift removal, gentle bilateral smoothing, CLAHE, partial padding, and resize.
+      2. Regime classification:
+         - Clean high-contrast images are left untouched (preserving natural dynamic range).
+         - Bright washed-out glare images use Log-Headroom H(L) + radial disc leveling +
+           bounded terrace step Poisson reconstruction + drift normalization.
+         - Images with localized flare discs on dark or high-contrast backgrounds use
+           localized radial disc & isolated terrace step removal in L-space without washing
+           out sign strokes.
+      3. Gentle bilateral smoothing, CLAHE, partial padding, and resize.
     """
 
     # Class-level defaults for backward-compatible unpickling of older .joblib models
@@ -69,11 +70,13 @@ class GlareRemover:
     sharp_sigma: float = 1.0
     med_floor: float = 145.0
     p5_floor: float = 55.0
+    max_glare_std: float = 46.0
     flat_frac_min: float = 0.5
     min_len_frac: float = 2.0
     method: str = "log_poisson"
     headroom_s0: float = 65.0
     step_T_H: float = 0.31
+    step_T_H_max: float = 0.90
     iso_step_L: float = 7.5
 
     def __init__(
@@ -105,11 +108,13 @@ class GlareRemover:
         # Regime & log-headroom parameters
         med_floor: float = 145.0,
         p5_floor: float = 55.0,
+        max_glare_std: float = 46.0,
         flat_frac_min: float = 0.5,
         min_len_frac: float = 2.0,
         method: str = "log_poisson",
         headroom_s0: float = 65.0,
         step_T_H: float = 0.31,
+        step_T_H_max: float = 0.90,
         iso_step_L: float = 7.5,
         **kwargs: Any,
     ):
@@ -139,12 +144,14 @@ class GlareRemover:
 
         self.med_floor = med_floor
         self.p5_floor = p5_floor
+        self.max_glare_std = max_glare_std
         self.flat_frac_min = flat_frac_min
         self.min_len_frac = min_len_frac
 
         self.method = method
         self.headroom_s0 = headroom_s0
         self.step_T_H = step_T_H
+        self.step_T_H_max = step_T_H_max
         self.iso_step_L = iso_step_L
         for k, v in kwargs.items():
             setattr(self, k, v)
@@ -183,21 +190,91 @@ class GlareRemover:
     @staticmethod
     def detect_plus_centers(L: np.ndarray) -> List[Tuple[int, int]]:
         """
-        Detects exact 5-pixel '+' synthetic flare centers (y, x) where the center and
-        its 4 axial neighbors have uniform brightness (spread <= 3.5) and sit >= 5 levels
-        above all 4 diagonal neighbors.
+        Detects exact 5-pixel '+' synthetic flare centers (y, x) while rejecting
+        false positives on bright vertical/horizontal sign strokes by checking all 8
+        perimeter neighbors (4 diagonals at dist sqrt(2) and 4 axial outer tips at dist 2)
+        as well as the 5x5 median residual.
         """
-        if L.shape[0] < 3 or L.shape[1] < 3:
+        if L.shape[0] < 5 or L.shape[1] < 5:
             return []
         Lf = L.astype(np.float32)
-        c = Lf[1:-1, 1:-1]
-        plus = np.stack([c, Lf[:-2, 1:-1], Lf[2:, 1:-1], Lf[1:-1, :-2], Lf[1:-1, 2:]], axis=0)
-        diag = np.stack([Lf[:-2, :-2], Lf[:-2, 2:], Lf[2:, :-2], Lf[2:, 2:]], axis=0)
-        is_cross = (
+        m5 = cv2.medianBlur(L.astype(np.uint8), 5).astype(np.float32)
+        R = np.pad(Lf - m5, 1, mode="constant", constant_values=0.0)
+        Lp = np.pad(Lf, 1, mode="edge")
+
+        c = Lp[2:-2, 2:-2]
+        u1 = Lp[1:-3, 2:-2]
+        d1 = Lp[3:-1, 2:-2]
+        l1 = Lp[2:-2, 1:-3]
+        r1 = Lp[2:-2, 3:-1]
+
+        ul = Lp[1:-3, 1:-3]
+        ur = Lp[1:-3, 3:-1]
+        dl = Lp[3:-1, 1:-3]
+        dr = Lp[3:-1, 3:-1]
+
+        u2 = Lp[0:-4, 2:-2]
+        d2 = Lp[4:, 2:-2]
+        l2 = Lp[2:-2, 0:-4]
+        r2 = Lp[2:-2, 4:]
+
+        plus = np.stack([c, u1, d1, l1, r1], axis=0)
+        diag = np.stack([ul, ur, dl, dr], axis=0)
+        tips = np.stack([u2, d2, l2, r2], axis=0)
+        ring = np.concatenate([diag, tips], axis=0)
+
+        # 1. Strict 5x5 island check in raw L
+        cond_raw = (
             ((plus.max(axis=0) - plus.min(axis=0)) <= 3.5)
-            & ((plus.min(axis=0) - diag.max(axis=0)) >= 5.0)
-            & (c >= 170.0)
+            & ((plus.min(axis=0) - ring.max(axis=0)) >= 4.5)
+            & ((diag.max(axis=0) - diag.min(axis=0)) <= 26.0)
+            & (c >= 165.0)
         )
+
+        # 2. Row/column local-jump check (handles '+' centers straddling a terrace step)
+        row_mid_flat = (np.maximum.reduce([l1, c, r1]) - np.minimum.reduce([l1, c, r1])) <= 3.5
+        col_mid_flat = (np.maximum.reduce([u1, c, d1]) - np.minimum.reduce([u1, c, d1])) <= 3.5
+        jump_top = (u1 - np.maximum(ul, ur)) >= 4.5
+        jump_bot = (d1 - np.maximum(dl, dr)) >= 4.5
+        jump_lft = (l1 - np.maximum(ul, dl)) >= 4.5
+        jump_rgt = (r1 - np.maximum(ur, dr)) >= 4.5
+        jump_tips = (
+            ((u1 - u2) >= 4.5)
+            & ((d1 - d2) >= 4.5)
+            & ((l1 - l2) >= 4.5)
+            & ((r1 - r2) >= 4.5)
+        )
+        bg_flat = (np.abs(ul - ur) <= 6.0) & (np.abs(dl - dr) <= 6.0)
+        cond_local = (
+            (row_mid_flat | col_mid_flat)
+            & jump_top
+            & jump_bot
+            & jump_lft
+            & jump_rgt
+            & jump_tips
+            & bg_flat
+            & (c >= 110.0)
+        )
+
+        # 3. 5x5 median residual impulse check
+        plus_R = np.stack(
+            [R[2:-2, 2:-2], R[1:-3, 2:-2], R[3:-1, 2:-2], R[2:-2, 1:-3], R[2:-2, 3:-1]],
+            axis=0,
+        )
+        diag_R = np.stack(
+            [R[1:-3, 1:-3], R[1:-3, 3:-1], R[3:-1, 1:-3], R[3:-1, 3:-1]], axis=0
+        )
+        tips_R = np.stack(
+            [R[0:-4, 2:-2], R[4:, 2:-2], R[2:-2, 0:-4], R[2:-2, 4:]], axis=0
+        )
+        cond_res = (
+            (plus_R.min(axis=0) >= 4.5)
+            & (diag_R.max(axis=0) <= 2.5)
+            & (tips_R.max(axis=0) <= 3.0)
+            & (c >= max(115.0, float(np.percentile(Lf, 35))))
+        )
+
+        is_cross = cond_raw | cond_local | cond_res
         ys, xs = np.where(is_cross)
         order = np.argsort(-c[ys, xs])
         return [(int(ys[i] + 1), int(xs[i] + 1)) for i in order]
@@ -265,75 +342,150 @@ class GlareRemover:
         self, L: np.ndarray
     ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
         """
-        Despikes 5-pixel '+' flare crosshairs using a 5x5 median, levels concentric flare
-        discs in Log-Headroom space, zeroes out remaining binary terrace steps, and
-        reconstructs the glare-free image via Poisson DCT.
+        Despikes 5-pixel '+' flare crosshairs using a 5x5 median and applies either:
+          - Full Log-Headroom + Radial Disc + Bounded Terrace Poisson reconstruction (for
+            washed-out low-contrast glare images), or
+          - Localized L-space Radial Disc + Terrace Poisson removal (for dark or high-contrast
+            images that contain localized synthetic flare discs), or
+          - Bypass (for clean high-contrast images).
         """
         Lf = L.astype(np.float32)
         centers = self.detect_plus_centers(Lf)
 
         # 1. Selective 5x5 median despiking (removes 5-pixel '+' flare center spikes without blurring edges)
         m5 = cv2.medianBlur(L.astype(np.uint8), 5).astype(np.float32)
-        Lc = np.where((Lf - m5 > 4.0) & (Lf >= 165.0), m5, Lf)
+        Lc = np.where((Lf - m5 > 4.0) & (Lf >= 110.0), m5, Lf)
 
         p5_L = float(np.percentile(Lc, 5))
         med = float(np.median(Lc))
-        regime = (len(centers) > 0) or (p5_L >= self.p5_floor) or (med >= self.med_floor)
+        std_L = float(Lc.std())
+
+        washed_out = (std_L < self.max_glare_std) and (
+            (p5_L >= self.p5_floor and med >= 140.0) or (med >= self.med_floor)
+        )
+        has_discs = len(centers) > 0
+        regime = washed_out or has_discs
 
         if not regime:
             edge_map = np.zeros(Lf.shape, dtype=bool)
             info = dict(
                 regime=False,
+                washed_out=False,
                 median=med,
                 p5_L=p5_L,
+                std_L=std_L,
                 plus_centers=centers,
                 layer_thresholds=np.array([]),
                 n_zeroed=0,
             )
             return Lf, edge_map, info
 
-        # 2. Transform to log-headroom space and level concentric discs around '+' centers
-        H = self._to_headroom(Lc)
-        H_lev, seam_mask = self._level_radial_discs(H, centers)
+        if washed_out:
+            # 2a. Bright washed-out glare regime: Log-Headroom + Radial Disc + Bounded Terrace Step Zeroing
+            H = self._to_headroom(Lc)
+            H_lev, seam_mask = self._level_radial_discs(H, centers)
 
-        gx = np.zeros_like(H_lev)
-        gy = np.zeros_like(H_lev)
-        gx[:, :-1] = H_lev[:, 1:] - H_lev[:, :-1]
-        gy[:-1, :] = H_lev[1:, :] - H_lev[:-1, :]
+            gx = np.zeros_like(H_lev)
+            gy = np.zeros_like(H_lev)
+            gx[:, :-1] = H_lev[:, 1:] - H_lev[:, :-1]
+            gy[:-1, :] = H_lev[1:, :] - H_lev[:-1, :]
 
-        dlx = np.zeros_like(Lc)
-        dly = np.zeros_like(Lc)
-        dlx[:, :-1] = Lc[:, 1:] - Lc[:, :-1]
-        dly[:-1, :] = Lc[1:, :] - Lc[:-1, :]
+            dlx = np.zeros_like(Lc)
+            dly = np.zeros_like(Lc)
+            dlx[:, :-1] = Lc[:, 1:] - Lc[:, :-1]
+            dly[:-1, :] = Lc[1:, :] - Lc[:-1, :]
 
-        # 3. Catch secondary binary ghost-disc steps (1-pixel jump >= iso_step_L between flat 1px neighbors)
-        iso_x = np.zeros_like(gx, dtype=bool)
-        iso_y = np.zeros_like(gy, dtype=bool)
-        if Lc.shape[1] >= 4:
-            iso_x[:, 1:-2] = (
-                (np.abs(dlx[:, 1:-2]) >= self.iso_step_L)
-                & (np.abs(dlx[:, :-3]) <= 1.0)
-                & (np.abs(dlx[:, 2:-1]) <= 1.0)
-            )
-        if Lc.shape[0] >= 4:
-            iso_y[1:-2, :] = (
-                (np.abs(dly[1:-2, :]) >= self.iso_step_L)
-                & (np.abs(dly[:-3, :]) <= 1.0)
-                & (np.abs(dly[2:-1, :]) <= 1.0)
-            )
+            iso_x = np.zeros_like(gx, dtype=bool)
+            iso_y = np.zeros_like(gy, dtype=bool)
+            if Lc.shape[1] >= 4:
+                iso_x[:, 1:-2] = (
+                    (np.abs(dlx[:, 1:-2]) >= self.iso_step_L)
+                    & (np.abs(dlx[:, :-3]) <= 1.5)
+                    & (np.abs(dlx[:, 2:-1]) <= 1.5)
+                )
+            if Lc.shape[0] >= 4:
+                iso_y[1:-2, :] = (
+                    (np.abs(dly[1:-2, :]) >= self.iso_step_L)
+                    & (np.abs(dly[:-3, :]) <= 1.5)
+                    & (np.abs(dly[2:-1, :]) <= 1.5)
+                )
 
-        zx = (np.abs(gx) > self.step_T_H) | iso_x
-        zy = (np.abs(gy) > self.step_T_H) | iso_y
-        zx[:, :-1] |= (seam_mask[:, :-1] | seam_mask[:, 1:]) & (np.abs(gx[:, :-1]) > 0.08)
-        zy[:-1, :] |= (seam_mask[:-1, :] | seam_mask[1:, :]) & (np.abs(gy[:-1, :]) > 0.08)
+            flat_nx = np.ones_like(gx, dtype=bool)
+            flat_ny = np.ones_like(gy, dtype=bool)
+            if Lc.shape[1] >= 4:
+                flat_nx[:, 1:-2] = (np.abs(dlx[:, :-3]) <= 3.5) | (np.abs(dlx[:, 2:-1]) <= 3.5)
+            if Lc.shape[0] >= 4:
+                flat_ny[1:-2, :] = (np.abs(dly[:-3, :]) <= 3.5) | (np.abs(dly[2:-1, :]) <= 3.5)
 
-        gx[zx] = 0.0
-        gy[zy] = 0.0
-        div = gx.copy()
-        div[:, 1:] -= gx[:, :-1]
-        div += gy
-        div[1:, :] -= gy[:-1, :]
-        flat = self.poisson_dct(div)
+            zx = (
+                (np.abs(gx) > self.step_T_H)
+                & (np.abs(gx) < self.step_T_H_max)
+                & flat_nx
+            ) | iso_x
+            zy = (
+                (np.abs(gy) > self.step_T_H)
+                & (np.abs(gy) < self.step_T_H_max)
+                & flat_ny
+            ) | iso_y
+            zx[:, :-1] |= (seam_mask[:, :-1] | seam_mask[:, 1:]) & (np.abs(gx[:, :-1]) > 0.08)
+            zy[:-1, :] |= (seam_mask[:-1, :] | seam_mask[1:, :]) & (np.abs(gy[:-1, :]) > 0.08)
+
+            gx[zx] = 0.0
+            gy[zy] = 0.0
+            div = gx.copy()
+            div[:, 1:] -= gx[:, :-1]
+            div += gy
+            div[1:, :] -= gy[:-1, :]
+            flat = self.poisson_dct(div)
+        else:
+            # 2b. Localized flare discs on dark or high-contrast sign crops (e.g. Col 1 & Col 3):
+            # Level concentric discs and zero out isolated/tangential-flat steps near '+' centers in L-space
+            L_lev, seam_mask = self._level_radial_discs(Lc / 65.0, centers)
+            L_lev = L_lev * 65.0
+
+            gx = np.zeros_like(L_lev)
+            gy = np.zeros_like(L_lev)
+            gx[:, :-1] = L_lev[:, 1:] - L_lev[:, :-1]
+            gy[:-1, :] = L_lev[1:, :] - L_lev[:-1, :]
+
+            h, w = L_lev.shape
+            Y, X = np.ogrid[:h, :w]
+            near_disc = np.zeros((h, w), dtype=bool)
+            for cy, cx in centers:
+                near_disc |= ((Y - cy) ** 2 + (X - cx) ** 2) <= (24 ** 2)
+
+            iso_x = np.zeros_like(gx, dtype=bool)
+            iso_y = np.zeros_like(gy, dtype=bool)
+            if w >= 4:
+                iso_x[:, 1:-2] = (
+                    (np.abs(gx[:, 1:-2]) >= 6.5)
+                    & (np.abs(gx[:, 1:-2]) <= 36.0)
+                    & (np.abs(gx[:, :-3]) <= 1.5)
+                    & (np.abs(gx[:, 2:-1]) <= 1.5)
+                )
+            if h >= 4:
+                iso_y[1:-2, :] = (
+                    (np.abs(gy[1:-2, :]) >= 6.5)
+                    & (np.abs(gy[1:-2, :]) <= 36.0)
+                    & (np.abs(gy[:-3, :]) <= 1.5)
+                    & (np.abs(gy[2:-1, :]) <= 1.5)
+                )
+
+            tang_x = near_disc & (np.abs(gx) >= 6.5) & (np.abs(gx) <= 36.0) & (np.abs(gy) <= 2.0)
+            tang_y = near_disc & (np.abs(gy) >= 6.5) & (np.abs(gy) <= 36.0) & (np.abs(gx) <= 2.0)
+
+            zx = iso_x | tang_x
+            zy = iso_y | tang_y
+            zx[:, :-1] |= (seam_mask[:, :-1] | seam_mask[:, 1:]) & (np.abs(gx[:, :-1]) > 4.0)
+            zy[:-1, :] |= (seam_mask[:-1, :] | seam_mask[1:, :]) & (np.abs(gy[:-1, :]) > 4.0)
+
+            gx[zx] = 0.0
+            gy[zy] = 0.0
+            div = gx.copy()
+            div[:, 1:] -= gx[:, :-1]
+            div += gy
+            div[1:, :] -= gy[:-1, :]
+            flat = self.poisson_dct(div) + med
 
         edge_map = np.zeros(Lf.shape, dtype=bool)
         edge_map[:, :-1] |= zx[:, :-1]
@@ -343,20 +495,28 @@ class GlareRemover:
 
         info = dict(
             regime=True,
+            washed_out=washed_out,
             median=med,
             p5_L=p5_L,
+            std_L=std_L,
             plus_centers=centers,
             layer_thresholds=np.array([]),
             n_zeroed=int(zx.sum() + zy.sum()),
         )
         return flat, edge_map, info
 
-    def _to_uint8(self, flat: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Adaptive drift removal and robust percentile scaling."""
-        sigma_d = max(float(self.drift_sigma), 0.45 * min(flat.shape))
-        d = flat - cv2.GaussianBlur(flat, (0, 0), sigma_d)
-        s = np.percentile(np.abs(d), 92) + 1e-6
-        scaled = np.clip(d / s * self.gain + 128.0, 0, 255).astype(np.uint8)
+    def _to_uint8(self, flat: np.ndarray, washed_out: bool = True) -> Tuple[np.ndarray, np.ndarray]:
+        """Adaptive drift removal (for washed-out glare) or direct [p2, p98] stretch (for local discs)."""
+        if washed_out:
+            sigma_d = max(float(self.drift_sigma), 0.45 * min(flat.shape))
+            d = flat - cv2.GaussianBlur(flat, (0, 0), sigma_d)
+            s = np.percentile(np.abs(d), 92) + 1e-6
+            scaled = np.clip(d / s * self.gain + 128.0, 0, 255).astype(np.uint8)
+            return d, scaled
+
+        d = flat - float(flat.mean())
+        p2, p98 = np.percentile(flat, [2, 98])
+        scaled = np.clip((flat - p2) / (p98 - p2 + 1e-6) * 255.0, 0, 255).astype(np.uint8)
         return d, scaled
 
     # ---------- Geometry helpers ----------
@@ -398,7 +558,7 @@ class GlareRemover:
         flat, edge_map, info = self.remove_steps_selective(L)
 
         if info["regime"]:
-            d, scaled_u8 = self._to_uint8(flat)
+            d, scaled_u8 = self._to_uint8(flat, washed_out=info.get("washed_out", True))
         else:
             # Clean image: preserve natural dynamic range and edges
             d = flat - float(flat.mean())
