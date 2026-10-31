@@ -15,3 +15,5 @@ dependencies:
   - ipywidgets
   - scipy
   - tqdm
+  - scikit-learn
+  - scikit-image
