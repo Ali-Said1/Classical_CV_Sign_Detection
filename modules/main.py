@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from glare_pipeline import GlareRemover
 from feature_extractor import HOGSIFTExtractor
 from model_trainer import GlareTrackMLPTrainer
+from digit_refiner import DigitRefiner
 
 _HERE      = Path(__file__).resolve().parent
 MODEL_PATH = Path("glare_nn_model.joblib")
@@ -21,24 +22,32 @@ def main():
 
     if retrain:
         # 1. Image-only glare removal & normalization pipeline
-        glare_remover = GlareRemover(
-            headroom_s0=65.0,
-            step_T_H=0.31,
-            iso_step_L=7.5,
-            med_floor=145.0,
-            p5_floor=55.0,
-            drift_sigma=8.0,
-            gain=65.0,
-            size=(64, 64),
-            smooth_mode="bilateral",
-            sigma_color=8.0,
-            pad_frac=0.5,
-            use_clahe=True,
-            clip_limit=1.8,
-            tile_grid_size=(3, 3),
+        # glare_remover = GlareRemover(
+        #     headroom_s0=65.0,
+        #     step_T_H=0.31,
+        #     iso_step_L=7.5,
+        #     med_floor=145.0,
+        #     p5_floor=55.0,
+        #     drift_sigma=8.0,
+        #     gain=65.0,
+        #     size=(64, 64),
+        #     smooth_mode="bilateral",
+        #     sigma_color=8.0,
+        #     pad_frac=0.5,
+        #     use_clahe=True,
+        #     clip_limit=1.8,
+        #     tile_grid_size=(3, 3),
+        # )
+        GLARE_PARAMS = dict(
+            headroom_s0=65.0, step_T_H=0.31, iso_step_L=7.5,
+            med_floor=145.0, p5_floor=55.0, drift_sigma=8.0, gain=65.0,
+            smooth_mode="bilateral", sigma_color=8.0, pad_frac=0.5,
+            use_clahe=True, clip_limit=1.8, tile_grid_size=(3, 3),
         )
+        glare_remover = GlareRemover(**GLARE_PARAMS, size=(64, 64))
+        refiner = DigitRefiner(preprocessor=GlareRemover(**GLARE_PARAMS, size=(96, 96)))
 
-        # 2. HOG + Dense RootSIFT feature extractor
+        # 2. HOG + RootSIFT feature extractor
         extractor = HOGSIFTExtractor(
             preprocessor=glare_remover,
             use_hog=True,
@@ -47,26 +56,25 @@ def main():
             hog_orientations=9,
             hog_pixels_per_cell=(8, 8),
             hog_cells_per_block=(2, 2),
-            sift_step=8,
-            sift_size=8,
         )
 
         # 3. Track-aware Multi-Branch Classical ML trainer (holds out 25% of physical tracks per class)
         trainer = GlareTrackMLPTrainer(
             extractor=extractor,
             hidden_layer_sizes=(512, 256, 128),
-            alpha=1e-2,
+            alpha=1e-1,
             max_iter=500,
             seed=0,
+            refiner=refiner,
         )
 
         fit_results = trainer.fit(
             root=DATA_ROOT,
             classes=CLASSES,
-            val_track_frac=0.25,       # 25% of tracks per class held out for testing
-            max_tracks_per_class=15,   # set to None to use all tracks in every class folder
-            sort_by_glare=True,
-            glare_L=230,
+            val_track_frac=0.2,       # 20% of tracks per class held out for testing
+            max_tracks_per_class=None,   # set to None to use all tracks in every class folder
+            sort_by_glare=False,
+            #glare_L=230,
         )
         trainer.save(MODEL_PATH)
         trainer.plot_test_samples(fit_results, n_show=8)

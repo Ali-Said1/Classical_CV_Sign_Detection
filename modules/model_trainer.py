@@ -12,7 +12,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import accuracy_score, confusion_matrix, classification_report
 
 from feature_extractor import HOGSIFTExtractor
-
+from digit_refiner import DigitRefiner
 
 class GlareTrackMLPTrainer:
     """
@@ -28,12 +28,14 @@ class GlareTrackMLPTrainer:
         alpha: float = 1e-3,
         max_iter: int = 400,
         seed: int = 0,
+        refiner: Optional[DigitRefiner] = None,
     ):
         self.extractor = extractor if extractor is not None else HOGSIFTExtractor()
         self.hidden_layer_sizes = hidden_layer_sizes
         self.alpha = alpha
         self.max_iter = max_iter
         self.seed = seed
+        self.refiner = refiner
 
         self.scaler: Optional[StandardScaler] = None
         self.clf: Optional[MLPClassifier] = None
@@ -124,6 +126,16 @@ class GlareTrackMLPTrainer:
 
         return train_samples, test_samples
 
+    @staticmethod
+    def _augment(bgr: np.ndarray, rng: np.random.RandomState) -> np.ndarray:
+        h, w = bgr.shape[:2]
+        M = cv2.getRotationMatrix2D((w / 2, h / 2), rng.uniform(-8, 8), rng.uniform(0.9, 1.1))
+        out = cv2.warpAffine(bgr, M, (w, h), borderMode=cv2.BORDER_REPLICATE)
+        out = cv2.convertScaleAbs(out, alpha=rng.uniform(0.8, 1.2), beta=rng.uniform(-20, 20))
+        if rng.rand() < 0.3:
+            out = cv2.GaussianBlur(out, (3, 3), 0)
+        return out
+
     # ---------- Feature Matrix Construction ----------
     def _build_dataset(
         self, samples: List[Tuple[Path, int]], desc: str = "data"
@@ -161,6 +173,21 @@ class GlareTrackMLPTrainer:
 
         print(f"\nExtracting features (train={len(train_s)}, held-out={len(test_s)})...")
         Xtr, ytr, _ = self._build_dataset(train_s, "train")
+        
+        # augment class 0 (training images only): 150 -> about 1200 samples
+        rng_aug = np.random.RandomState(self.seed)
+        aug_X, aug_y = [], []
+        for path, label in train_s:
+            if label != 0:
+                continue
+            bgr = cv2.imread(str(path))
+            for _ in range(3):
+                feat, _ = self.extractor.extract(self._augment(bgr, rng_aug), is_bgr=True)
+                aug_X.append(feat)
+                aug_y.append(label)
+        Xtr = np.concatenate([Xtr, np.array(aug_X, dtype=np.float32)])
+        ytr = np.concatenate([ytr, np.array(aug_y)])
+
         Xte, yte, te_finals = self._build_dataset(test_s, "held-out")
         print(f"Feature vector dimension: {Xtr.shape[1]}")
 
@@ -175,9 +202,15 @@ class GlareTrackMLPTrainer:
             random_state=self.seed,
         )
         self.clf.fit(self.scaler.transform(Xtr), ytr)
+        if self.refiner is not None:
+            self.refiner.fit([p for p, _ in train_s], [c for _, c in train_s])
 
         train_acc = float(self.clf.score(self.scaler.transform(Xtr), ytr))
         pred_te = self.clf.predict(self.scaler.transform(Xte))
+        if self.refiner is not None:
+            print(f"Stage-1 only accuracy: {accuracy_score(yte, pred_te):.4f}")
+            pred_te = self._refine(pred_te, [p for p, _ in test_s])
+            print("(numbers below are stage 1 + stage 2)")
         self.test_acc_ = float(accuracy_score(yte, pred_te))
         cm = confusion_matrix(yte, pred_te, labels=self.classes_)
 
@@ -196,7 +229,15 @@ class GlareTrackMLPTrainer:
             "test_finals": te_finals,
             "test_preds": pred_te,
         }
-
+    
+    def _refine(self, preds, paths):
+        """Re-decide every 0/1 prediction with the stage-2 refiner."""
+        out = np.array(preds).copy()
+        idx = [i for i, p in enumerate(out) if p in (0, 1)]
+        if idx:
+            out[idx] = self.refiner.predict_paths([paths[i] for i in idx])
+        return out
+    
     def plot_test_samples(
         self, fit_results: Dict[str, Any], n_show: int = 8
     ) -> None:
@@ -274,7 +315,11 @@ class GlareTrackMLPTrainer:
         pred_label = int(self.clf.classes_[probs.argmax()])
         confidence = float(probs.max())
         class_probs = {int(c): float(p) for c, p in zip(self.clf.classes_, probs)}
-
+        if getattr(self, "refiner", None) is not None and pred_label in (0, 1):
+            p01 = self.refiner.predict_proba(img_or_path, is_bgr=is_bgr)
+            print(f"stage 1 said {pred_label}; stage 2 -> P(0)={p01[0]:.3f}, P(1)={p01[1]:.3f}")
+            pred_label = int(np.argmax(p01))
+            confidence = float(p01.max())
         true_c = None
         if isinstance(img_or_path, (str, Path)):
             p = Path(img_or_path)
@@ -314,7 +359,7 @@ class GlareTrackMLPTrainer:
                 col_idx += 1
             if "sift" in vis:
                 ax[col_idx].imshow(vis["sift"])
-                ax[col_idx].set_title("Dense SIFT")
+                ax[col_idx].set_title("SIFT")
 
             for a in ax:
                 a.axis("off")

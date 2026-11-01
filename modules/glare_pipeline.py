@@ -1,7 +1,7 @@
 # glare_pipeline.py
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Tuple, Optional, Dict, Any, Union, List
+from typing import Tuple, Dict, Any, Union, List
 import numpy as np
 import cv2
 import matplotlib.pyplot as plt
@@ -11,12 +11,6 @@ try:
     _HAS_SCIPY = True
 except ImportError:
     _HAS_SCIPY = False
-
-try:
-    from skimage.filters import threshold_multiotsu
-    _HAS_SKIMAGE = True
-except ImportError:
-    _HAS_SKIMAGE = False
 
 
 @dataclass
@@ -30,6 +24,20 @@ class PreprocessResult:
     contrast: np.ndarray
     final_img: np.ndarray
     info: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class GlareDetection:
+    """Output of the detection stage (no pixels are corrected here, apart from the despiked copy Lc)."""
+    Lf: np.ndarray
+    Lc: np.ndarray            # despiked L
+    centers: List[Tuple[int, int]]
+    med: float
+    p5_L: float
+    std_L: float
+    washed_out: bool
+    has_discs: bool
+    regime: bool
 
 
 class GlareRemover:
@@ -47,14 +55,6 @@ class GlareRemover:
     """
 
     # Class-level defaults for backward-compatible unpickling of older .joblib models
-    T: float = 6.0
-    T_max: float = 80.0
-    l_floor: int = 150
-    regime_frac: float = 0.6
-    use_layers: bool = True
-    k_max: int = 5
-    min_gap: int = 10
-    min_frac: float = 0.02
     drift_sigma: float = 8.0
     gain: float = 65.0
     smooth_mode: str = "bilateral"
@@ -65,15 +65,9 @@ class GlareRemover:
     use_clahe: bool = True
     clip_limit: float = 1.8
     tile_grid_size: Tuple[int, int] = (3, 3)
-    use_sharpen: bool = False
-    sharp_amount: float = 0.8
-    sharp_sigma: float = 1.0
     med_floor: float = 145.0
     p5_floor: float = 55.0
     max_glare_std: float = 46.0
-    flat_frac_min: float = 0.5
-    min_len_frac: float = 2.0
-    method: str = "log_poisson"
     headroom_s0: float = 65.0
     step_T_H: float = 0.31
     step_T_H_max: float = 0.90
@@ -81,15 +75,6 @@ class GlareRemover:
 
     def __init__(
         self,
-        # Step removal parameters
-        T: float = 6.0,
-        T_max: float = 80.0,
-        l_floor: int = 150,
-        regime_frac: float = 0.6,
-        use_layers: bool = True,
-        k_max: int = 5,
-        min_gap: int = 10,
-        min_frac: float = 0.02,
         # Normalization & smoothing parameters
         drift_sigma: float = 8.0,
         gain: float = 65.0,
@@ -102,31 +87,16 @@ class GlareRemover:
         use_clahe: bool = True,
         clip_limit: float = 1.8,
         tile_grid_size: Tuple[int, int] = (3, 3),
-        use_sharpen: bool = False,
-        sharp_amount: float = 0.8,
-        sharp_sigma: float = 1.0,
         # Regime & log-headroom parameters
         med_floor: float = 145.0,
         p5_floor: float = 55.0,
         max_glare_std: float = 46.0,
-        flat_frac_min: float = 0.5,
-        min_len_frac: float = 2.0,
-        method: str = "log_poisson",
         headroom_s0: float = 65.0,
         step_T_H: float = 0.31,
         step_T_H_max: float = 0.90,
         iso_step_L: float = 7.5,
         **kwargs: Any,
     ):
-        self.T = T
-        self.T_max = T_max
-        self.l_floor = l_floor
-        self.regime_frac = regime_frac
-        self.use_layers = use_layers
-        self.k_max = k_max
-        self.min_gap = min_gap
-        self.min_frac = min_frac
-
         self.drift_sigma = drift_sigma
         self.gain = gain
         self.smooth_mode = smooth_mode
@@ -138,17 +108,11 @@ class GlareRemover:
         self.use_clahe = use_clahe
         self.clip_limit = clip_limit
         self.tile_grid_size = tile_grid_size
-        self.use_sharpen = use_sharpen
-        self.sharp_amount = sharp_amount
-        self.sharp_sigma = sharp_sigma
 
         self.med_floor = med_floor
         self.p5_floor = p5_floor
         self.max_glare_std = max_glare_std
-        self.flat_frac_min = flat_frac_min
-        self.min_len_frac = min_len_frac
 
-        self.method = method
         self.headroom_s0 = headroom_s0
         self.step_T_H = step_T_H
         self.step_T_H_max = step_T_H_max
@@ -338,21 +302,13 @@ class GlareRemover:
 
         return H_out, seam_mask
 
-    def remove_steps_selective(
-        self, L: np.ndarray
-    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
-        """
-        Despikes 5-pixel '+' flare crosshairs using a 5x5 median and applies either:
-          - Full Log-Headroom + Radial Disc + Bounded Terrace Poisson reconstruction (for
-            washed-out low-contrast glare images), or
-          - Localized L-space Radial Disc + Terrace Poisson removal (for dark or high-contrast
-            images that contain localized synthetic flare discs), or
-          - Bypass (for clean high-contrast images).
-        """
+    # ---------- Detection / Correction ----------
+    def detect(self, L: np.ndarray) -> GlareDetection:
+        """Finds '+' flare centers, despikes them, and classifies the glare regime."""
         Lf = L.astype(np.float32)
         centers = self.detect_plus_centers(Lf)
 
-        # 1. Selective 5x5 median despiking (removes 5-pixel '+' flare center spikes without blurring edges)
+        # Selective 5x5 median despiking (removes 5-pixel '+' flare center spikes without blurring edges)
         m5 = cv2.medianBlur(L.astype(np.uint8), 5).astype(np.float32)
         Lc = np.where((Lf - m5 > 4.0) & (Lf >= 110.0), m5, Lf)
 
@@ -364,9 +320,26 @@ class GlareRemover:
             (p5_L >= self.p5_floor and med >= 140.0) or (med >= self.med_floor)
         )
         has_discs = len(centers) > 0
-        regime = washed_out or has_discs
+        return GlareDetection(
+            Lf=Lf, Lc=Lc, centers=centers, med=med, p5_L=p5_L, std_L=std_L,
+            washed_out=washed_out, has_discs=has_discs, regime=washed_out or has_discs,
+        )
 
-        if not regime:
+    def correct(
+        self, det: GlareDetection
+    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+        """
+        Applies the correction chosen by `det`:
+          - Full Log-Headroom + Radial Disc + Bounded Terrace Poisson reconstruction (for
+            washed-out low-contrast glare images), or
+          - Localized L-space Radial Disc + Terrace Poisson removal (for dark or high-contrast
+            images that contain localized synthetic flare discs), or
+          - Bypass (for clean high-contrast images).
+        """
+        Lf, Lc, centers = det.Lf, det.Lc, det.centers
+        med, p5_L, std_L, washed_out = det.med, det.p5_L, det.std_L, det.washed_out
+
+        if not det.regime:
             edge_map = np.zeros(Lf.shape, dtype=bool)
             info = dict(
                 regime=False,
@@ -375,7 +348,6 @@ class GlareRemover:
                 p5_L=p5_L,
                 std_L=std_L,
                 plus_centers=centers,
-                layer_thresholds=np.array([]),
                 n_zeroed=0,
             )
             return Lf, edge_map, info
@@ -500,10 +472,15 @@ class GlareRemover:
             p5_L=p5_L,
             std_L=std_L,
             plus_centers=centers,
-            layer_thresholds=np.array([]),
             n_zeroed=int(zx.sum() + zy.sum()),
         )
         return flat, edge_map, info
+
+    def remove_steps_selective(
+        self, L: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+        """Backward-compatible wrapper: detect, then correct."""
+        return self.correct(self.detect(L))
 
     def _to_uint8(self, flat: np.ndarray, washed_out: bool = True) -> Tuple[np.ndarray, np.ndarray]:
         """Adaptive drift removal (for washed-out glare) or direct [p2, p98] stretch (for local discs)."""
@@ -529,10 +506,6 @@ class GlareRemover:
         t = extra_h // 2
         b = extra_h - t
         return cv2.copyMakeBorder(im, t, b, l, r, cv2.BORDER_REPLICATE)
-
-    def _unsharp(self, im: np.ndarray) -> np.ndarray:
-        blur = cv2.GaussianBlur(im, (0, 0), self.sharp_sigma)
-        return cv2.addWeighted(im, 1.0 + self.sharp_amount, blur, -self.sharp_amount, 0)
 
     # ---------- Execution & Visualization ----------
     @staticmethod
@@ -580,8 +553,6 @@ class GlareRemover:
             contrast = sm
 
         final = cv2.resize(self._pad_partial(contrast), self.size, interpolation=self.interp)
-        if self.use_sharpen:
-            final = self._unsharp(final)
 
         return PreprocessResult(
             L=L,
