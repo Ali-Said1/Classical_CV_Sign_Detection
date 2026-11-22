@@ -9,15 +9,15 @@ import numpy as np
 
 # Paths are built from the script's location so it works from any working directory
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, '..', 'Training Set')   # adjust '..' to wherever 'Training Set' is
+DATA_DIR = os.path.join(BASE_DIR, 'Training Set')
 
 # Tunable parameters (tune these by analysing the two image sets)
-SIZE = 128                          # fixed size every image is resized to before Hough
+SIZE = 128                          # fixed size every image is letterboxed to before Hough
 BLUR_CANDIDATES = [3, 5, 7, 9]      # odd median-blur sizes tried on every image (the best one is kept per image)
-DP = 1                              # Ratio between the resolution of the accumulator and the resolution of the input image - A smaller DP means a more detailed accumulator
+DP = 1.5                            # accumulator resolution ratio (recommended >= 1.5 for HOUGH_GRADIENT_ALT)
 MIN_DIST_RATIO = 3                  # minDist = rows / MIN_DIST_RATIO - the minimum distance between detected circle centers
-PARAM1 = 12                         # Canny high threshold - low threshold is derived internally
-PARAM2 = 35                         # accumulator threshold (lower = more circles)
+HOUGH_PARAM1 = 200                  # Canny high threshold for HOUGH_GRADIENT_ALT
+HOUGH_PARAM2 = 0.75                 # normalized circularity threshold in (0, 1] for HOUGH_GRADIENT_ALT
 MIN_RADIUS = 15                     # Smallest allowed circle radius in pixels
 MAX_RADIUS = 45                     # Largest allowed circle radius in pixels
 PAD = 5                             # extra pixels around each crop
@@ -48,18 +48,32 @@ class CircleDetector:
                    max_radius=int(params['MAX_RADIUS_RATIO'] * SIZE))
 
     @staticmethod
-    def load_gray(path):
-        '''reads an image as gray at the fixed size (no blur, the detector chooses it per image)'''
-        img = cv.imread(path, cv.IMREAD_GRAYSCALE)
-        return cv.resize(img, (SIZE, SIZE))
+    def _letterbox(img, size=SIZE):
+        '''scales uniformly to fit inside size x size and pads borders so circles are not distorted into ellipses'''
+        h, w = img.shape[:2]
+        scale = size / max(h, w)
+        new_w = max(int(round(w * scale)), 1)
+        new_h = max(int(round(h * scale)), 1)
+        resized = cv.resize(img, (new_w, new_h))
+        pad_x = (size - new_w) // 2
+        pad_y = (size - new_h) // 2
+        pad_right = size - new_w - pad_x
+        pad_bottom = size - new_h - pad_y
+        padded = cv.copyMakeBorder(
+            resized, pad_y, pad_bottom, pad_x, pad_right, cv.BORDER_REPLICATE
+        )
+        return padded, scale, pad_x, pad_y
 
     @staticmethod
-    def otsu_param1(gray):
-        t, _ = cv.threshold(gray, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
-        return t
+    def load_gray(path):
+        '''reads an image as gray, letterboxed to the fixed size (no blur, the detector chooses it per image)'''
+        img = cv.imread(path, cv.IMREAD_GRAYSCALE)
+        if img is None:
+            raise FileNotFoundError(f'Could not read image: {path}')
+        return CircleDetector._letterbox(img, SIZE)[0]
 
     def detect(self, raw_gray, rmin=None, rmax=None):
-        '''tries every blur size with and without sharpening on this image and keeps the strongest detection; returns the circle in HoughCircles format, or None'''
+        '''tries every blur size with and without sharpening on this image and keeps the highest-scoring circle; returns the circle in HoughCircles format, or None'''
         rmin = self.min_radius if rmin is None else rmin
         rmax = self.max_radius if rmax is None else rmax
         best = None
@@ -75,23 +89,25 @@ class CircleDetector:
 
     @staticmethod
     def crop_circle(img, x, y, r, pad=PAD):
-        '''extracts a rectangular crop around a detected circle'''
+        '''extracts a rectangular crop around a detected circle (falls back to img if empty)'''
         h, w = img.shape[:2]
         x0, y0 = max(x - r - pad, 0), max(y - r - pad, 0)   # top-left corner
         x1, y1 = min(x + r + pad, w), min(y + r + pad, h)   # bottom-right corner
+        if x1 <= x0 or y1 <= y0:
+            return img
         return img[y0:y1, x0:x1]
 
     def process(self, filename):
-        '''loads an image, detects the circle and crops it; returns (resized image, detection overlay, crops) or None if the image can't be opened'''
+        '''loads an image, detects the circle and crops it in original coordinates; falls back to [src] on miss, or None if the image can't be opened'''
         src = cv.imread(filename, cv.IMREAD_COLOR)
         if src is None:
             return None
 
-        # Fixed size so the radius / param2 values mean the same thing for every image
-        src = cv.resize(src, (SIZE, SIZE))
+        # Letterbox to fixed square size without distorting aspect ratio
+        padded, scale, pad_x, pad_y = self._letterbox(src, SIZE)
 
         # Gray (blur and sharpening are chosen per image inside detect)
-        gray = cv.cvtColor(src, cv.COLOR_BGR2GRAY)
+        gray = cv.cvtColor(padded, cv.COLOR_BGR2GRAY)
 
         circles = self.detect(gray)
 
@@ -99,13 +115,18 @@ class CircleDetector:
         crops = []
 
         if circles is not None:
-            circles = np.round(circles[0]).astype(int)
-            for x, y, r in circles:
-                cv.circle(detected, (x, y), 1, (255, 0, 255), 3)       # center
-                cv.circle(detected, (x, y), r, (255, 0, 255), 3)       # outline
-                crops.append(self.crop_circle(src, x, y, r))
+            thickness = max(int(round(2 / scale)), 1)
+            pad_orig = max(int(round(PAD / scale)), 1)
+            for x, y, r in circles[0]:
+                ox = int(round((float(x) - pad_x) / scale))
+                oy = int(round((float(y) - pad_y) / scale))
+                orad = max(int(round(float(r) / scale)), 1)
+                cv.circle(detected, (ox, oy), 1, (255, 0, 255), thickness)       # center
+                cv.circle(detected, (ox, oy), orad, (255, 0, 255), thickness)    # outline
+                crops.append(self.crop_circle(src, ox, oy, orad, pad=pad_orig))
         else:
             print('No circles detected')
+            crops.append(src)
 
         return src, detected, crops
 
@@ -132,15 +153,41 @@ class CircleDetector:
 
     # ===================== private =====================
 
-    def _scan(self, gray, rmin, rmax, p2_start=80, p2_min=10, step=5):
-        '''per-image parameters: param1 from this image's Otsu, param2 scanned from strict to loose; returns (param2 reached, strongest circle) or None'''
-        p1 = int(self.otsu_param1(gray))
-        for p2 in range(p2_start, p2_min - 1, -step):
-            c = cv.HoughCircles(gray, cv.HOUGH_GRADIENT, DP, SIZE / MIN_DIST_RATIO,
-                                param1=p1, param2=p2, minRadius=rmin, maxRadius=rmax)
-            if c is not None:
-                return p2, c[:, :1]          # keep only the strongest circle
-        return None
+    @staticmethod
+    def _score_circle(gray, x, y, r):
+        '''grayscale-only geometric score: prefers darker border ring around a brighter interior and larger valid outer circles'''
+        h, w = gray.shape[:2]
+        Y, X = np.ogrid[:h, :w]
+        dist = np.hypot(X - x, Y - y)
+        inner = dist <= 0.65 * r
+        ring = (dist >= 0.85 * r) & (dist <= 1.08 * r)
+        if not inner.any() or not ring.any():
+            return -1e9
+        contrast = float(np.median(gray[inner])) - float(np.median(gray[ring]))
+        ring_weight = 1.0 if contrast > 0.0 else 0.5
+        return ring_weight * (float(r) / float(SIZE)) + 0.005 * float(np.clip(contrast, -20.0, 60.0))
+
+    def _scan(self, gray, rmin, rmax, param1=HOUGH_PARAM1, param2=HOUGH_PARAM2):
+        '''single HOUGH_GRADIENT_ALT pass per preprocessed image; scores all candidates and returns (score, best circle) or None'''
+        c = cv.HoughCircles(
+            gray,
+            cv.HOUGH_GRADIENT_ALT,
+            DP,
+            SIZE / MIN_DIST_RATIO,
+            param1=param1,
+            param2=param2,
+            minRadius=rmin,
+            maxRadius=rmax,
+        )
+        if c is None:
+            return None
+        best = None
+        for idx in range(c.shape[1]):
+            x, y, r = c[0, idx]
+            sc = self._score_circle(gray, float(x), float(y), float(r))
+            if best is None or sc > best[0]:
+                best = (sc, c[:, idx : idx + 1])
+        return best
 
     @staticmethod
     def _sharpen(gray):
@@ -151,6 +198,8 @@ class CircleDetector:
     @staticmethod
     def _resize_to_height(img, height):
         '''resizes an image to a specified height while preserving its aspect ratio'''
+        if img is None or img.size == 0 or img.shape[0] == 0:
+            return np.zeros((height, height, 3), dtype=np.uint8)
         scale = height / img.shape[0]
         return cv.resize(img, (max(int(img.shape[1] * scale), 1), height))
 
