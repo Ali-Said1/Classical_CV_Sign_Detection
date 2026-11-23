@@ -7,6 +7,6 @@ def read_image(path):
     try:
         data = np.fromfile(path, dtype=np.uint8)
         img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-    except Exception:
+    except (OSError, ValueError, cv2.error):
         return None
     return img if img is not None and img.size else None
