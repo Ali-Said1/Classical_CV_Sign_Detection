@@ -17,7 +17,7 @@ class LetterboxResizer:
     def __init__(
         self,
         target_size: int = 64,
-        border_mode: int = cv2.BORDER_CONSTANT,
+        border_mode: int = cv2.BORDER_REPLICATE,
         border_value: Tuple[int, int, int] = (0, 0, 0),
     ) -> None:
         self.target_size = int(target_size)

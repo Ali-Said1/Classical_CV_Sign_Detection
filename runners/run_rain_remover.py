@@ -28,7 +28,11 @@ if "--save" in sys.argv or (
 
 import matplotlib.pyplot as plt
 
-from rain_remover import DirectionalRainRemover
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from modules.rain_remover import DirectionalRainRemover
 
 
 SHOWCASE_FIRST = (

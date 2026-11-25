@@ -7,8 +7,8 @@ import numpy as np
 
 # Decision: crop class 0 and 1 if the first model predicts either of them, so we crop circles with the Hough circle transform.
 
-# Paths are built from the script's location so it works from any working directory
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Paths are built from the repository root so it works from any working directory
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(BASE_DIR, 'Training Set')
 
 # Tunable parameters (tune these by analysing the two image sets)
