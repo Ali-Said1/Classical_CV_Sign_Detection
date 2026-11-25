@@ -10,13 +10,18 @@ glare/non-glare samples and the full Training Set.
 
 import argparse
 from pathlib import Path
+import sys
 from typing import List, Tuple
 
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 
-from glare_remover import IterativeGammaGlareRemover
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from modules.glare_remover import IterativeGammaGlareRemover
 
 
 SHOWCASE_FIRST = (

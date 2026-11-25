@@ -106,10 +106,10 @@ class DirectionalRainRemover:
         achrom_spr_base: float = 9.5,
         ridge_thr: float = 8.5,
         coarse_min_energy: float = 0.85,
-        min_valid_energy: float = 1.55,
-        min_inner_energy: float = 1.45,
-        min_anisotropy: float = 1.25,
-        min_energy_aniso_prod: float = 2.60,
+        min_valid_energy: float = 1.70,
+        min_inner_energy: float = 1.50,
+        min_anisotropy: float = 1.35,
+        min_energy_aniso_prod: float = 2.85,
         min_vertical_outer_energy: float = 0.60,
     ) -> None:
         self.max_tilt_deg = float(max_tilt_deg)
@@ -647,7 +647,7 @@ class DirectionalRainRemover:
                 ~is_white_plateau
             )
 
-        ty, tx, ny, nx, _ = _TANGENT_KERNEL_BANK[top_deg]
+        ty, tx, ny, nx, k_par = _TANGENT_KERNEL_BANK[top_deg]
 
         # 1. Tangent closing bridges micro-gaps inside individual streaks
         k_t = np.zeros((5, 5), dtype=np.uint8)
@@ -679,11 +679,6 @@ class DirectionalRainRemover:
         b_var = db0 * db0 + db1 * db1 + db2 * db2
         cov_bi = db0 * di0 + db1 * di1 + db2 * di2
         all_sat = img_min >= np.float32(ceil_thr)
-        opaque_glyph = (
-            (b_ch >= np.float32(14.0))
-            & (~all_sat)
-            & (cov_bi < np.float32(0.56) * b_var)
-        )
 
         diff_r = img_f - rough_bg
         dr0, dr1, dr2 = diff_r[:, :, 0], diff_r[:, :, 1], diff_r[:, :, 2]
@@ -691,6 +686,18 @@ class DirectionalRainRemover:
         dr_max = np.maximum(dr0, np.maximum(dr1, dr2))
         dr_med = (dr0 + dr1 + dr2) - dr_min - dr_max
         dr_spr = dr_max - dr_min
+
+        red_drop = (
+            (b2 > b0 + np.float32(12.0))
+            & (img_max >= np.float32(165.0))
+            & (dr_min >= np.float32(20.0))
+        )
+        opaque_glyph = (
+            (b_ch >= np.float32(14.0))
+            & (~all_sat)
+            & (~red_drop)
+            & (cov_bi < np.float32(0.56) * b_var)
+        )
         is_streak_flank = (
             (dr_min >= np.float32(-3.5))
             & (dr_med >= np.float32(7.0))
@@ -699,7 +706,7 @@ class DirectionalRainRemover:
             & (~opaque_glyph)
         )
 
-        # 3. Anisotropic hysteresis growth: 2 perp+tangent steps, then 1 tangent-only step
+        # 3. Anisotropic hysteresis growth + border-tip tangent extrapolation
         work = grown.copy()
         for _ in range(2):
             wf = work.astype(np.float32)
@@ -714,11 +721,42 @@ class DirectionalRainRemover:
                 break
             work = new_w
 
-        wf = work.astype(np.float32)
-        nb_tan = (
-            _shift_f(wf, h, w, -ty, -tx, cv2.BORDER_CONSTANT) > np.float32(0.25)
-        ) | (_shift_f(wf, h, w, ty, tx, cv2.BORDER_CONSTANT) > np.float32(0.25))
-        work = work | (nb_tan & is_streak_flank)
+        b_m = min(4, mn // 4)
+        border_band = np.zeros((h, w), dtype=bool)
+        if b_m > 0:
+            border_band[:b_m, :] = True
+            border_band[-b_m:, :] = True
+            border_band[:, :b_m] = True
+            border_band[:, -b_m:] = True
+        luma_p65 = float(np.percentile(img_luma, 65.0))
+        border_cand = (
+            border_band
+            & (~is_white_plateau)
+            & (~opaque_glyph)
+            & (
+                (img_luma >= rough_luma + np.float32(4.0))
+                | (img_luma >= np.float32(max(luma_p65, 85.0)))
+            )
+        )
+        for _ in range(3):
+            wf = work.astype(np.float32)
+            nb_tan = (
+                _shift_f(wf, h, w, -ty, -tx, cv2.BORDER_CONSTANT) > np.float32(0.20)
+            ) | (_shift_f(wf, h, w, ty, tx, cv2.BORDER_CONSTANT) > np.float32(0.20))
+            new_w = work | (nb_tan & (is_streak_flank | border_cand))
+            if np.array_equal(new_w, work):
+                break
+            work = new_w
+
+        border_dil = (
+            cv2.dilate(
+                work.astype(np.uint8),
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                iterations=1,
+            )
+            > 0
+        )
+        work = work | (border_dil & border_cand)
 
         # Final 1-px skirt capture for residual Gaussian halo
         dil1 = (
@@ -736,7 +774,7 @@ class DirectionalRainRemover:
             & (~opaque_glyph)
         )
 
-        # 4. Outside-mask Telea reconstruction + white-interior floor + downward luma guard
+        # 4. Telea background + edge-preserving physical achromatic unblending
         rad = 3 if mn < 45 else 4
         bg_telea = cv2.inpaint(
             bgr, work.astype(np.uint8) * 255, rad, cv2.INPAINT_TELEA
@@ -747,19 +785,58 @@ class DirectionalRainRemover:
             bg_telea,
         )
 
+        wf = work.astype(np.float32)
         alpha = np.where(
             work,
             np.float32(1.0),
-            cv2.GaussianBlur(work.astype(np.float32), (3, 3), 0.7),
+            cv2.GaussianBlur(wf, (3, 3), 0.7),
         ).astype(np.float32)
         bg_luma = (
             bg_telea[:, :, 0] + bg_telea[:, :, 1] + bg_telea[:, :, 2]
         ) * np.float32(1.0 / 3.0)
-        tgt = np.where(
+        tgt_telea = np.where(
             (bg_luma <= img_luma)[:, :, None],
             bg_telea,
             np.minimum(img_f, bg_telea),
         )
+
+        diff_t = np.maximum(np.float32(0.0), img_f - bg_telea)
+        dt0, dt1, dt2 = diff_t[:, :, 0], diff_t[:, :, 1], diff_t[:, :, 2]
+        r_min = np.minimum(dt0, np.minimum(dt1, dt2))
+        r_max = np.maximum(dt0, np.maximum(dt1, dt2))
+        r_med = (dt0 + dt1 + dt2) - r_min - r_max
+        r_par = cv2.filter2D(
+            np.where(work, r_med, np.float32(0.0)).astype(np.float32),
+            cv2.CV_32F,
+            k_par,
+        ) / np.maximum(cv2.filter2D(wf, cv2.CV_32F, k_par), np.float32(0.25))
+        r_safe = np.minimum(
+            r_par, np.maximum(np.float32(0.0), img_luma - bg_luma) + np.float32(8.0)
+        )
+        sub = np.clip(img_f - r_safe[:, :, None], 0.0, 255.0)
+        sub = np.where(
+            white_conn[:, :, None],
+            np.maximum(sub, white_floor[:, :, None]),
+            sub,
+        )
+
+        bg_ch = bg_telea.max(axis=2) - bg_telea.min(axis=2)
+        im_ch = img_max - img_min
+        desat_w = np.clip(
+            (bg_ch - im_ch - np.float32(10.0)) / np.float32(28.0), 0.0, 1.0
+        )
+        clip_w = np.clip(
+            (img_max - np.float32(ceil_thr - 25.0)) / np.float32(25.0), 0.0, 1.0
+        )
+        cy0, cx0 = 0.5 * (h - 1.0), 0.5 * (w - 1.0)
+        r2 = ((yy - cy0) / max(0.5 * h, 1.0)) ** 2 + (
+            (xx - cx0) / max(0.5 * w, 1.0)
+        ) ** 2
+        base_w = np.where(
+            r2 > (0.72 ** 2), np.float32(0.85), np.float32(0.35)
+        ).astype(np.float32)
+        w_t = np.maximum(base_w, np.maximum(desat_w, clip_w))
+        tgt = (np.float32(1.0) - w_t[:, :, None]) * sub + w_t[:, :, None] * tgt_telea
         out_f = img_f * (np.float32(1.0) - alpha[:, :, None]) + tgt * alpha[:, :, None]
 
         final_bgr = np.clip(np.round(out_f), 0.0, 255.0).astype(np.uint8)

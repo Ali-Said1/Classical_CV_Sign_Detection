@@ -21,10 +21,10 @@ class LuminanceGammaCorrector:
 
     def __init__(
         self,
-        dark_med_ratio: float = 0.25,
-        max_p95_ratio: float = 0.65,
-        target_med_ratio: float = 0.45,
-        gamma_bounds: Tuple[float, float] = (0.35, 1.0),
+        dark_med_ratio: float = 0.18,
+        max_p95_ratio: float = 0.58,
+        target_med_ratio: float = 0.32,
+        gamma_bounds: Tuple[float, float] = (0.55, 1.0),
     ) -> None:
         self.dark_med_ratio = float(dark_med_ratio)
         self.max_p95_ratio = float(max_p95_ratio)
@@ -74,11 +74,11 @@ class ContrastEnhancer:
 
     def __init__(
         self,
-        min_dynamic_range: float = 0.40,
+        min_dynamic_range: float = 0.30,
         clip_limit: float = 2.0,
         tile_grid: Tuple[int, int] = (1, 1),
-        max_delta: float = 32.0,
-        blend: float = 0.80,
+        max_delta: float = 20.0,
+        blend: float = 0.65,
     ) -> None:
         self.min_dynamic_range = float(min_dynamic_range)
         self.clip_limit = float(clip_limit)

@@ -12,13 +12,18 @@ full Training Set.
 
 import argparse
 from pathlib import Path
+import sys
 from typing import List, Tuple
 
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 
-from occlusion_remover import LogPoissonOcclusionRemover
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from modules.occlusion_remover import LogPoissonOcclusionRemover
 
 
 SHOWCASE_FIRST = (
