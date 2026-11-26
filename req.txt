@@ -1,7 +1,7 @@
 # Python 3.13 CPU dependencies for Classical_CV_Sign_Detection
-numpy
-opencv-python
-scipy
-scikit-learn
-joblib
-matplotlib
+numpy==2.5.4
+opencv-python==5.0.0
+scipy==1.18.1
+scikit-learn==1.9.1
+joblib==1.6.0
+matplotlib==3.11.2
