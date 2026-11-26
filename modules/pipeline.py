@@ -55,12 +55,22 @@ from .sharpen import AdaptiveUnsharpEnhancer
 from features.hog import HOGExtractor
 from features.hsv import HSVExtractor
 from features.sift import SIFTExtractor
+from features.advanced_sift import AdvancedSIFTExtractor
+from features.surf import SURFExtractor
+from features.rift import RIFTExtractor
 from models.svm import SVMClassifier
 from models.hgb import HGBClassifier
 from models.rf import RFClassifier
 from models.two_stage import TwoStageClassifier
 
-FEATURES = {"hog": HOGExtractor, "hsv": HSVExtractor, "sift": SIFTExtractor}
+FEATURES = {
+    "hog": HOGExtractor,
+    "hsv": HSVExtractor,
+    "sift": SIFTExtractor,
+    "adv_sift": AdvancedSIFTExtractor,
+    "surf": SURFExtractor,
+    "rift": RIFTExtractor,
+}
 MODELS = {"svm": SVMClassifier, "hgb": HGBClassifier, "rf": RFClassifier}
 
 SHOWCASE_SAMPLES: Tuple[Tuple[str, Path], ...] = (
@@ -362,6 +372,7 @@ def run_evaluation(
     model_name: str = "svm",
     report_path: Optional[Path] = None,
     cm_dir: Optional[Path] = None,
+    cache_path: Optional[Path] = None,
 ) -> None:
     """
     Run `_run_evaluation_impl` while mirroring everything printed to the terminal
@@ -372,7 +383,9 @@ def run_evaluation(
     cm_dir = Path(cm_dir) if cm_dir else Path(f"confusion_matrices_{tag}")
 
     with tee_stdout_to_file(report_path):
-        _run_evaluation_impl(root, target_size, feature_names, model_name, cm_dir)
+        _run_evaluation_impl(
+            root, target_size, feature_names, model_name, cm_dir, cache_path=cache_path
+        )
     print(f"\nTerminal output saved -> {report_path}")
 
 
@@ -382,6 +395,7 @@ def _run_evaluation_impl(
     feature_names: Tuple[str, ...] = ("hog", "hsv"),
     model_name: str = "svm",
     cm_dir: Path = Path("confusion_matrices"),
+    cache_path: Optional[Path] = None,
 ) -> None:
     """
     Evaluate progressive cumulative pipeline stages across the full dataset
@@ -390,106 +404,169 @@ def _run_evaluation_impl(
     """
     from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 
-    paths = sorted(root.glob("*/*.png"))
-    if not paths:
-        raise FileNotFoundError(f"No dataset PNGs found under {root}")
-
-    pipe = SignCleaningPipeline(target_size=target_size)
-    refiner = SecondStageRefiner(pipe)
-    stage2_imgs: List[Optional[np.ndarray]] = []
-
     stage_keys = [
         "0_Raw", "1_+Glare", "2_+Occlusion", "3_+Rain", "4_+WhiteBalance",
         "5_+Gamma", "6_+Contrast", "7_+Sharpen", "8_+Letterbox",
     ]
-    imgs: Dict[str, List[np.ndarray]] = {k: [] for k in stage_keys}
-    trig_counts: Dict[str, int] = {k: 0 for k in STAGE_NAMES}
-    time_ms: Dict[str, float] = {k: 0.0 for k in STAGE_NAMES}
-    y_list: List[int] = []
-    is_test_list: List[bool] = []
+    cache_file = Path(cache_path) if cache_path is not None else None
 
-    print(f"Evaluating {len(paths)} images from {root} (target_size={target_size})...")
-    t_all = time.perf_counter()
+    if cache_file is not None and cache_file.is_file():
+        print(f"Loading cached cleaned stage arrays -> {cache_file}")
+        data = np.load(cache_file, allow_pickle=False)
+        imgs = {k: list(data[f"imgs_{k}"]) for k in stage_keys}
+        s2_arr = data["stage2_imgs"]
+        s2_has = data["stage2_has"]
+        stage2_imgs = [s2_arr[i] if bool(s2_has[i]) else None for i in range(len(s2_has))]
+        y_list = data["y"].tolist()
+        is_test_list = data["is_test"].tolist()
+        trig_counts = {k: int(data[f"trig_{k}"]) for k in STAGE_NAMES}
+        time_ms = {k: float(data[f"time_{k}"]) for k in STAGE_NAMES}
+        total_s = float(data["total_s"])
 
-    for idx, p in enumerate(paths):
-        bgr = cv2.imread(str(p))
-        if bgr is None:
-            continue
-        cls = int(p.parent.name)
-        tr_id = int(p.stem.split("_")[1])
-        y_list.append(cls)
-        is_test_list.append((tr_id % 4) == 3)
-
-        cur = bgr
-        imgs["0_Raw"].append(_fixed(cur, target_size))
-
-        # 1. Glare
-        t0 = time.perf_counter()
-        trig, info = pipe.glare_remover.detect_glare(cur)
-        if trig:
-            cur = pipe.glare_remover.remove_glare(
-                cur, check_first=True, detection_info=info
-            )
-            trig_counts["glare"] += 1
-        time_ms["glare"] += (time.perf_counter() - t0) * 1000.0
-        imgs["1_+Glare"].append(_fixed(cur, target_size))
-
-        # 2. Occlusion
-        t0 = time.perf_counter()
-        occ_trig, info = pipe.occlusion_remover.detect_occlusion(cur)
-        if occ_trig:
-            cur = pipe.occlusion_remover.remove_occlusion(
-                cur, check_first=True, detection_info=info
-            )
-            trig_counts["occlusion"] += 1
-        time_ms["occlusion"] += (time.perf_counter() - t0) * 1000.0
-        imgs["2_+Occlusion"].append(_fixed(cur, target_size))
-
-        # 3. Rain (raw-gated when occlusion triggered)
-        t0 = time.perf_counter()
-        r_trig, info = pipe.rain_remover.detect_rain(cur)
-        if r_trig and occ_trig:
-            r_trig = pipe.rain_remover.detect_rain(bgr)[0]
-        if r_trig:
-            cur = pipe.rain_remover.remove_rain(
-                cur, check_first=False, detection_info=info
-            )
-            trig_counts["rain"] += 1
-        time_ms["rain"] += (time.perf_counter() - t0) * 1000.0
-        imgs["3_+Rain"].append(_fixed(cur, target_size))
-
-        # 4-7. White Balance -> Gamma -> Contrast -> Sharpen
-        tail = (
-            ("white_balance", "4_+WhiteBalance", pipe.white_balancer),
-            ("gamma", "5_+Gamma", pipe.gamma_corrector),
-            ("contrast", "6_+Contrast", pipe.contrast_enhancer),
-            ("sharpen", "7_+Sharpen", pipe.sharpener),
+        has_tr_crops = any(
+            (not is_test_list[i])
+            and (y_list[i] in SecondStageRefiner.TRIGGER_CLASSES)
+            and (stage2_imgs[i] is not None)
+            for i in range(len(y_list))
         )
-        for st_name, feat_key, mod in tail:
+        if not has_tr_crops:
+            pipe = SignCleaningPipeline(target_size=target_size)
+            refiner = SecondStageRefiner(pipe)
+            tr_01 = [
+                i for i in range(len(y_list))
+                if (not is_test_list[i]) and (y_list[i] in refiner.TRIGGER_CLASSES)
+            ]
+            print(f"Backfilling Stage-2 training crops ({len(tr_01)} class 0/1 imgs)...")
+            for i in tr_01:
+                stage2_imgs[i] = refiner.crop(imgs["7_+Sharpen"][i])
+            zero_crop = np.zeros((target_size, target_size, 3), dtype=np.uint8)
+            payload = dict(data)
+            payload["stage2_imgs"] = np.stack(
+                [c if c is not None else zero_crop for c in stage2_imgs], axis=0
+            )
+            payload["stage2_has"] = np.array(
+                [c is not None for c in stage2_imgs], dtype=bool
+            )
+            np.savez(cache_file, **payload)
+            print(f"Updated stage cache -> {cache_file}")
+    else:
+        paths = sorted(root.glob("*/*.png"))
+        if not paths:
+            raise FileNotFoundError(f"No dataset PNGs found under {root}")
+
+        pipe = SignCleaningPipeline(target_size=target_size)
+        refiner = SecondStageRefiner(pipe)
+        stage2_imgs: List[Optional[np.ndarray]] = []
+
+        imgs: Dict[str, List[np.ndarray]] = {k: [] for k in stage_keys}
+        trig_counts: Dict[str, int] = {k: 0 for k in STAGE_NAMES}
+        time_ms: Dict[str, float] = {k: 0.0 for k in STAGE_NAMES}
+        y_list: List[int] = []
+        is_test_list: List[bool] = []
+
+        print(f"Evaluating {len(paths)} images from {root} (target_size={target_size})...")
+        t_all = time.perf_counter()
+
+        for idx, p in enumerate(paths):
+            bgr = cv2.imread(str(p))
+            if bgr is None:
+                continue
+            cls = int(p.parent.name)
+            tr_id = int(p.stem.split("_")[1])
+            y_list.append(cls)
+            is_test_list.append((tr_id % 4) == 3)
+
+            cur = bgr
+            imgs["0_Raw"].append(_fixed(cur, target_size))
+
+            # 1. Glare
             t0 = time.perf_counter()
-            if mod.detect(cur)[0]:
-                cur = mod.treat(cur, check_first=False)
-                trig_counts[st_name] += 1
-            time_ms[st_name] += (time.perf_counter() - t0) * 1000.0
-            imgs[feat_key].append(_fixed(cur, target_size))
+            trig, info = pipe.glare_remover.detect_glare(cur)
+            if trig:
+                cur = pipe.glare_remover.remove_glare(
+                    cur, check_first=True, detection_info=info
+                )
+                trig_counts["glare"] += 1
+            time_ms["glare"] += (time.perf_counter() - t0) * 1000.0
+            imgs["1_+Glare"].append(_fixed(cur, target_size))
 
-        # second-stage crop (test split only: the classifier is not retrained)
-        stage2_imgs.append(refiner.crop(cur) if is_test_list[-1] else None)
+            # 2. Occlusion
+            t0 = time.perf_counter()
+            occ_trig, info = pipe.occlusion_remover.detect_occlusion(cur)
+            if occ_trig:
+                cur = pipe.occlusion_remover.remove_occlusion(
+                    cur, check_first=True, detection_info=info
+                )
+                trig_counts["occlusion"] += 1
+            time_ms["occlusion"] += (time.perf_counter() - t0) * 1000.0
+            imgs["2_+Occlusion"].append(_fixed(cur, target_size))
 
-        # 8. Letterbox Resize
-        t0 = time.perf_counter()
-        cur, box = pipe.resizer.treat(cur, check_first=True, return_box=True)
-        if box != (0, target_size, 0, target_size):
-            trig_counts["resize"] += 1
-        elif bgr.shape[:2] != (target_size, target_size):
-            trig_counts["resize"] += 1
-        time_ms["resize"] += (time.perf_counter() - t0) * 1000.0
-        imgs["8_+Letterbox"].append(_fixed(cur, target_size))
+            # 3. Rain (raw-gated when occlusion triggered)
+            t0 = time.perf_counter()
+            r_trig, info = pipe.rain_remover.detect_rain(cur)
+            if r_trig and occ_trig:
+                r_trig = pipe.rain_remover.detect_rain(bgr)[0]
+            if r_trig:
+                cur = pipe.rain_remover.remove_rain(
+                    cur, check_first=False, detection_info=info
+                )
+                trig_counts["rain"] += 1
+            time_ms["rain"] += (time.perf_counter() - t0) * 1000.0
+            imgs["3_+Rain"].append(_fixed(cur, target_size))
 
-        if (idx + 1) % 2000 == 0:
-            print(f"  processed {idx + 1}/{len(paths)}...", flush=True)
+            # 4-7. White Balance -> Gamma -> Contrast -> Sharpen
+            tail = (
+                ("white_balance", "4_+WhiteBalance", pipe.white_balancer),
+                ("gamma", "5_+Gamma", pipe.gamma_corrector),
+                ("contrast", "6_+Contrast", pipe.contrast_enhancer),
+                ("sharpen", "7_+Sharpen", pipe.sharpener),
+            )
+            for st_name, feat_key, mod in tail:
+                t0 = time.perf_counter()
+                if mod.detect(cur)[0]:
+                    cur = mod.treat(cur, check_first=False)
+                    trig_counts[st_name] += 1
+                time_ms[st_name] += (time.perf_counter() - t0) * 1000.0
+                imgs[feat_key].append(_fixed(cur, target_size))
 
-    total_s = time.perf_counter() - t_all
+            # second-stage crop (test split + training trigger classes for Stage-2 specialist)
+            need_s2 = is_test_list[-1] or (cls in refiner.TRIGGER_CLASSES)
+            stage2_imgs.append(refiner.crop(cur) if need_s2 else None)
+
+            # 8. Letterbox Resize
+            t0 = time.perf_counter()
+            cur, box = pipe.resizer.treat(cur, check_first=True, return_box=True)
+            if box != (0, target_size, 0, target_size):
+                trig_counts["resize"] += 1
+            elif bgr.shape[:2] != (target_size, target_size):
+                trig_counts["resize"] += 1
+            time_ms["resize"] += (time.perf_counter() - t0) * 1000.0
+            imgs["8_+Letterbox"].append(_fixed(cur, target_size))
+
+            if (idx + 1) % 2000 == 0:
+                print(f"  processed {idx + 1}/{len(paths)}...", flush=True)
+
+        total_s = time.perf_counter() - t_all
+        if cache_file is not None:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            zero_crop = np.zeros((target_size, target_size, 3), dtype=np.uint8)
+            s2_arr = np.stack([c if c is not None else zero_crop for c in stage2_imgs], axis=0)
+            s2_has = np.array([c is not None for c in stage2_imgs], dtype=bool)
+            payload = {
+                "stage2_imgs": s2_arr,
+                "stage2_has": s2_has,
+                "y": np.array(y_list, dtype=np.int32),
+                "is_test": np.array(is_test_list, dtype=bool),
+                "total_s": np.array(total_s, dtype=np.float64),
+            }
+            for k in stage_keys:
+                payload[f"imgs_{k}"] = np.stack(imgs[k], axis=0)
+            for k in STAGE_NAMES:
+                payload[f"trig_{k}"] = np.array(trig_counts[k], dtype=np.int64)
+                payload[f"time_{k}"] = np.array(time_ms[k], dtype=np.float64)
+            np.savez(cache_file, **payload)
+            print(f"Saved cleaned stage cache -> {cache_file}")
+
     n_imgs = len(y_list)
     y = np.array(y_list)
     is_test = np.array(is_test_list)
@@ -547,9 +624,25 @@ def _run_evaluation_impl(
         )
 
     # ---- second stage on top of the last stage ----
+    tr_s2_idx = [
+        i for i in tr_idx
+        if (y[i] in SecondStageRefiner.TRIGGER_CLASSES) and (stage2_imgs[i] is not None)
+    ]
+    n_tr_01 = int(np.isin(y[tr], list(SecondStageRefiner.TRIGGER_CLASSES)).sum())
+    crops_tr = [stage2_imgs[i] for i in tr_s2_idx]
+    y_tr_s2 = np.array([y[i] for i in tr_s2_idx], dtype=y.dtype)
+
+    if crops_tr and len(np.unique(y_tr_s2)) >= 2:
+        s2_extractors = [FEATURES[n]() for n in feature_names]
+        X_s2_tr = np.hstack([e.fit_transform(crops_tr) for e in s2_extractors])
+        specialist = MODELS[model_name]().fit(X_s2_tr, y_tr_s2)
+    else:
+        s2_extractors = final_ext
+        specialist = None
+
     crops_te = [stage2_imgs[i] for i in te_idx]
-    two_stage = TwoStageClassifier(final_clf)          # already fitted, no refit
-    pred2 = two_stage.predict(final_Xte, make_crop_features(crops_te.__getitem__, final_ext))
+    two_stage = TwoStageClassifier(final_clf, specialist=specialist)
+    pred2 = two_stage.predict(final_Xte, make_crop_features(crops_te.__getitem__, s2_extractors))
     n_trig = int(np.isin(final_pred, two_stage.trigger).sum())
     n_crop = sum(1 for p, c in zip(final_pred, crops_te) if p in two_stage.trigger and c is not None)
     key = "9_+TwoStage"
@@ -558,8 +651,10 @@ def _run_evaluation_impl(
     mf1 = f1_score(y[te], pred2, average="macro")
     cf1 = [round(float(v), 4) for v in f1_score(y[te], pred2, average=None)]
     print(f"{key:18s} | {acc:7.4f} | {wf1:7.4f} | {mf1:7.4f} | {cf1}")
-    print(f"  second stage: triggered={n_trig}, circle found={n_crop}, "
-          f"changed={(pred2 != final_pred).sum()}")
+    print(
+        f"  second stage: train_crops={len(crops_tr)}/{n_tr_01}, triggered={n_trig}, "
+        f"circle_found={n_crop}, changed={(pred2 != final_pred).sum()}"
+    )
     cms[key] = confusion_matrix(y[te], pred2, labels=list(CLASS_LABELS))
     save_confusion_matrix_png(
         cms[key],
@@ -641,7 +736,7 @@ def main() -> None:
     parser.add_argument(
         "--eval",
         action="store_true",
-        help="Run full-dataset progressive LinearSVC benchmark",
+        help="Run full-dataset progressive benchmark",
     )
     parser.add_argument(
         "--features", nargs="+", default=["hog", "hsv"], choices=list(FEATURES),
@@ -658,6 +753,10 @@ def main() -> None:
     parser.add_argument(
         "--cm-dir", type=Path, default=None,
         help="Directory for confusion matrix PNGs (default: confusion_matrices_<model>_<features>)",
+    )
+    parser.add_argument(
+        "--cache", type=Path, default=None,
+        help="Optional .npz path to cache/reuse cleaned stage images across --eval runs",
     )
     args = parser.parse_args()
 
@@ -702,6 +801,7 @@ def main() -> None:
             model_name=args.model,
             report_path=args.report,
             cm_dir=args.cm_dir,
+            cache_path=args.cache,
         )
         return
 
