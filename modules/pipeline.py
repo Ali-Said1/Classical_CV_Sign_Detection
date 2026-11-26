@@ -36,14 +36,42 @@ if (
 
 import matplotlib.pyplot as plt
 
-from contrast import ContrastEnhancer, LuminanceGammaCorrector
-from glare_remover import IterativeGammaGlareRemover
-from grey_world import WhiteBalancer
-from occlusion_remover import LogPoissonOcclusionRemover
-from rain_remover import DirectionalRainRemover
-from resizing import LetterboxResizer
-from sharpen import AdaptiveUnsharpEnhancer
+from .contrast import ContrastEnhancer, LuminanceGammaCorrector
+from .glare_remover import IterativeGammaGlareRemover
+from .grey_world import WhiteBalancer
+from .occlusion_remover import LogPoissonOcclusionRemover
+from .rain_remover import DirectionalRainRemover
+from .hough_parameters import Calibrator, CircleDetector
+from .reporting import (
+    CLASS_LABELS,
+    format_confusion_matrix,
+    save_confusion_matrix_png,
+    tee_stdout_to_file,
+)
+from .resizing import LetterboxResizer
+from .sharpen import AdaptiveUnsharpEnhancer
 
+
+from features.hog import HOGExtractor
+from features.hsv import HSVExtractor
+from features.sift import SIFTExtractor
+from features.advanced_sift import AdvancedSIFTExtractor
+from features.surf import SURFExtractor
+from features.rift import RIFTExtractor
+from models.svm import SVMClassifier
+from models.hgb import HGBClassifier
+from models.rf import RFClassifier
+from models.two_stage import TwoStageClassifier
+
+FEATURES = {
+    "hog": HOGExtractor,
+    "hsv": HSVExtractor,
+    "sift": SIFTExtractor,
+    "adv_sift": AdvancedSIFTExtractor,
+    "surf": SURFExtractor,
+    "rift": RIFTExtractor,
+}
+MODELS = {"svm": SVMClassifier, "hgb": HGBClassifier, "rf": RFClassifier}
 
 SHOWCASE_SAMPLES: Tuple[Tuple[str, Path], ...] = (
     ("Glare (Class 1)", Path("Training Set/1/00001_00004_00018.png")),
@@ -134,6 +162,7 @@ class SignCleaningPipeline:
         bgr: np.ndarray,
         return_trace: bool = False,
         return_stages: bool = False,
+        skip_resize: bool = False,
     ) -> Union[
         np.ndarray,
         Tuple[np.ndarray, Dict[str, Dict[str, Any]]],
@@ -264,7 +293,7 @@ class SignCleaningPipeline:
             (
                 "resize",
                 "8. Letterbox",
-                self.enable_resize,
+                self.enable_resize and not skip_resize,
                 self.resizer.detect,
                 lambda img: self.resizer.treat(img, check_first=False),
             ),
@@ -290,160 +319,259 @@ class SignCleaningPipeline:
         return self.treat(bgr)
 
 
-def _extract_hog_hsv(
-    bgr: np.ndarray,
-    hog: cv2.HOGDescriptor,
-    valid_box: Optional[Tuple[int, int, int, int]] = None,
+
+def _fixed(bgr: np.ndarray, size: int) -> np.ndarray:
+    """Uniform-size copy so stages 0-7 (not letterboxed yet) can be batched."""
+    if bgr.shape[:2] == (size, size):
+        return bgr
+    return cv2.resize(bgr, (size, size), interpolation=cv2.INTER_AREA)
+
+class SecondStageRefiner:
+    """Hough-based zoom on the sign's circle for the digit-level 0-vs-1 decision."""
+
+    TRIGGER_CLASSES = (0, 1)
+
+    def __init__(self, pipe: SignCleaningPipeline, inner_ratio: float = 0.75) -> None:
+        params = Calibrator.load_params()          # hough_params.json written by --calibrate
+        self.detector = CircleDetector.from_params(params) if params else CircleDetector()
+        self.pipe = pipe
+        self.inner_ratio = inner_ratio
+
+    def crop(self, cleaned_bgr: np.ndarray) -> Optional[np.ndarray]:
+        """Detect the circle on the cleaned (pre-resize) image and crop it. None if no circle."""
+        result = self.detector.process(
+            cleaned_bgr, inner_ratio=self.inner_ratio, display=False
+        )
+        if result is None:
+            return None
+        crop = result[2][0]
+        if crop is cleaned_bgr:          # Hough miss (or empty crop): process() falls back to the source image
+            return None
+        out = self.pipe.resizer.treat(crop, check_first=True)
+        return _fixed(out, self.pipe.target_size)
+
+
+def make_crop_features(get_crop, extractors):
+    """Provider for TwoStageClassifier.predict: crop features only for the rows asked for."""
+    def provider(idx):
+        sub, crops = [], []
+        for i in idx:
+            c = get_crop(int(i))
+            if c is not None:
+                sub.append(int(i))
+                crops.append(c)
+        if not sub:
+            return sub, None
+        return sub, np.hstack([e.transform(crops) for e in extractors])
+    return provider
+
+def run_evaluation(
+    root: Path,
     target_size: int = 64,
-) -> np.ndarray:
+    feature_names: Tuple[str, ...] = ("hog", "hsv"),
+    model_name: str = "svm",
+    report_path: Optional[Path] = None,
+    cm_dir: Optional[Path] = None,
+    cache_path: Optional[Path] = None,
+) -> None:
     """
-    Extract 48x48 HOG + normalized 16x8x8 HSV histogram.
-    When `valid_box` is provided from LetterboxResizer, masks HSV to the valid box.
+    Run `_run_evaluation_impl` while mirroring everything printed to the terminal
+    into a text file named `<model>_<features>.txt` (e.g. svm_hog_hsv.txt).
     """
-    rz = (
-        bgr
-        if bgr.shape[:2] == (48, 48)
-        else cv2.resize(bgr, (48, 48), interpolation=cv2.INTER_AREA)
-    )
-    gray = cv2.cvtColor(rz, cv2.COLOR_BGR2GRAY)
-    hog_feat = hog.compute(gray).ravel()
-    hsv = cv2.cvtColor(rz, cv2.COLOR_BGR2HSV)
+    tag = f"{model_name}_{'_'.join(feature_names)}"
+    report_path = Path(report_path) if report_path else Path(f"{tag}.txt")
+    cm_dir = Path(cm_dir) if cm_dir else Path(f"confusion_matrices_{tag}")
 
-    mask: Optional[np.ndarray] = None
-    if valid_box is not None:
-        y0, y1, x0, x1 = valid_box
-        scale = 48.0 / float(max(target_size, 1))
-        sy0 = int(np.clip(round(y0 * scale), 0, 47))
-        sy1 = int(np.clip(round(y1 * scale), sy0 + 1, 48))
-        sx0 = int(np.clip(round(x0 * scale), 0, 47))
-        sx1 = int(np.clip(round(x1 * scale), sx0 + 1, 48))
-        mask = np.zeros((48, 48), dtype=np.uint8)
-        mask[sy0:sy1, sx0:sx1] = 255
-
-    hist = cv2.calcHist(
-        [hsv], [0, 1, 2], mask, [16, 8, 8], [0, 180, 0, 256, 0, 256]
-    ).ravel()
-    hist /= np.linalg.norm(hist) + 1e-6
-    return np.concatenate([hog_feat, hist * 2.0]).astype(np.float32)
+    with tee_stdout_to_file(report_path):
+        _run_evaluation_impl(
+            root, target_size, feature_names, model_name, cm_dir, cache_path=cache_path
+        )
+    print(f"\nTerminal output saved -> {report_path}")
 
 
-def run_evaluation(root: Path, target_size: int = 64) -> None:
+def _run_evaluation_impl(
+    root: Path,
+    target_size: int = 64,
+    feature_names: Tuple[str, ...] = ("hog", "hsv"),
+    model_name: str = "svm",
+    cm_dir: Path = Path("confusion_matrices"),
+    cache_path: Optional[Path] = None,
+) -> None:
     """
     Evaluate progressive cumulative pipeline stages across the full dataset
-    using track-split 5-class LinearSVC (track_id % 4 == 3 test split).
+    using a track-split 5-class classifier (track_id % 4 == 3 test split).
+    Prints scores plus a confusion matrix per stage and saves each as a PNG.
     """
-    from sklearn.metrics import accuracy_score, f1_score
-    from sklearn.svm import LinearSVC
-
-    paths = sorted(root.glob("*/*.png"))
-    if not paths:
-        raise FileNotFoundError(f"No dataset PNGs found under {root}")
-
-    pipe = SignCleaningPipeline(target_size=target_size)
-    hog = cv2.HOGDescriptor((48, 48), (16, 16), (8, 8), (8, 8), 9)
+    from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 
     stage_keys = [
-        "0_Raw",
-        "1_+Glare",
-        "2_+Occlusion",
-        "3_+Rain",
-        "4_+WhiteBalance",
-        "5_+Gamma",
-        "6_+Contrast",
-        "7_+Sharpen",
-        "8_+Letterbox",
+        "0_Raw", "1_+Glare", "2_+Occlusion", "3_+Rain", "4_+WhiteBalance",
+        "5_+Gamma", "6_+Contrast", "7_+Sharpen", "8_+Letterbox",
     ]
-    feats: Dict[str, List[np.ndarray]] = {k: [] for k in stage_keys}
-    trig_counts: Dict[str, int] = {k: 0 for k in STAGE_NAMES}
-    time_ms: Dict[str, float] = {k: 0.0 for k in STAGE_NAMES}
-    y_list: List[int] = []
-    is_test_list: List[bool] = []
+    cache_file = Path(cache_path) if cache_path is not None else None
 
-    print(f"Evaluating {len(paths)} images from {root} (target_size={target_size})...")
-    t_all = time.perf_counter()
+    if cache_file is not None and cache_file.is_file():
+        print(f"Loading cached cleaned stage arrays -> {cache_file}")
+        data = np.load(cache_file, allow_pickle=False)
+        imgs = {k: list(data[f"imgs_{k}"]) for k in stage_keys}
+        s2_arr = data["stage2_imgs"]
+        s2_has = data["stage2_has"]
+        stage2_imgs = [s2_arr[i] if bool(s2_has[i]) else None for i in range(len(s2_has))]
+        y_list = data["y"].tolist()
+        is_test_list = data["is_test"].tolist()
+        trig_counts = {k: int(data[f"trig_{k}"]) for k in STAGE_NAMES}
+        time_ms = {k: float(data[f"time_{k}"]) for k in STAGE_NAMES}
+        total_s = float(data["total_s"])
 
-    for idx, p in enumerate(paths):
-        bgr = cv2.imread(str(p))
-        if bgr is None:
-            continue
-        cls = int(p.parent.name)
-        tr_id = int(p.stem.split("_")[1])
-        y_list.append(cls)
-        is_test_list.append((tr_id % 4) == 3)
-
-        cur = bgr
-        feats["0_Raw"].append(_extract_hog_hsv(cur, hog))
-
-        # 1. Glare
-        t0 = time.perf_counter()
-        trig, info = pipe.glare_remover.detect_glare(cur)
-        if trig:
-            cur = pipe.glare_remover.remove_glare(
-                cur, check_first=True, detection_info=info
-            )
-            trig_counts["glare"] += 1
-        time_ms["glare"] += (time.perf_counter() - t0) * 1000.0
-        feats["1_+Glare"].append(_extract_hog_hsv(cur, hog))
-
-        # 2. Occlusion
-        t0 = time.perf_counter()
-        occ_trig, info = pipe.occlusion_remover.detect_occlusion(cur)
-        if occ_trig:
-            cur = pipe.occlusion_remover.remove_occlusion(
-                cur, check_first=True, detection_info=info
-            )
-            trig_counts["occlusion"] += 1
-        time_ms["occlusion"] += (time.perf_counter() - t0) * 1000.0
-        feats["2_+Occlusion"].append(_extract_hog_hsv(cur, hog))
-
-        # 3. Rain (raw-gated when occlusion triggered)
-        t0 = time.perf_counter()
-        r_trig, info = pipe.rain_remover.detect_rain(cur)
-        if r_trig and occ_trig:
-            r_trig = pipe.rain_remover.detect_rain(bgr)[0]
-        if r_trig:
-            cur = pipe.rain_remover.remove_rain(
-                cur, check_first=False, detection_info=info
-            )
-            trig_counts["rain"] += 1
-        time_ms["rain"] += (time.perf_counter() - t0) * 1000.0
-        feats["3_+Rain"].append(_extract_hog_hsv(cur, hog))
-
-        # 4-7. White Balance -> Gamma -> Contrast -> Sharpen
-        tail = (
-            ("white_balance", "4_+WhiteBalance", pipe.white_balancer),
-            ("gamma", "5_+Gamma", pipe.gamma_corrector),
-            ("contrast", "6_+Contrast", pipe.contrast_enhancer),
-            ("sharpen", "7_+Sharpen", pipe.sharpener),
+        has_tr_crops = any(
+            (not is_test_list[i])
+            and (y_list[i] in SecondStageRefiner.TRIGGER_CLASSES)
+            and (stage2_imgs[i] is not None)
+            for i in range(len(y_list))
         )
-        for st_name, feat_key, mod in tail:
+        if not has_tr_crops:
+            pipe = SignCleaningPipeline(target_size=target_size)
+            refiner = SecondStageRefiner(pipe)
+            tr_01 = [
+                i for i in range(len(y_list))
+                if (not is_test_list[i]) and (y_list[i] in refiner.TRIGGER_CLASSES)
+            ]
+            print(f"Backfilling Stage-2 training crops ({len(tr_01)} class 0/1 imgs)...")
+            for i in tr_01:
+                stage2_imgs[i] = refiner.crop(imgs["7_+Sharpen"][i])
+            zero_crop = np.zeros((target_size, target_size, 3), dtype=np.uint8)
+            payload = dict(data)
+            payload["stage2_imgs"] = np.stack(
+                [c if c is not None else zero_crop for c in stage2_imgs], axis=0
+            )
+            payload["stage2_has"] = np.array(
+                [c is not None for c in stage2_imgs], dtype=bool
+            )
+            np.savez(cache_file, **payload)
+            print(f"Updated stage cache -> {cache_file}")
+    else:
+        paths = sorted(root.glob("*/*.png"))
+        if not paths:
+            raise FileNotFoundError(f"No dataset PNGs found under {root}")
+
+        pipe = SignCleaningPipeline(target_size=target_size)
+        refiner = SecondStageRefiner(pipe)
+        stage2_imgs: List[Optional[np.ndarray]] = []
+
+        imgs: Dict[str, List[np.ndarray]] = {k: [] for k in stage_keys}
+        trig_counts: Dict[str, int] = {k: 0 for k in STAGE_NAMES}
+        time_ms: Dict[str, float] = {k: 0.0 for k in STAGE_NAMES}
+        y_list: List[int] = []
+        is_test_list: List[bool] = []
+
+        print(f"Evaluating {len(paths)} images from {root} (target_size={target_size})...")
+        t_all = time.perf_counter()
+
+        for idx, p in enumerate(paths):
+            bgr = cv2.imread(str(p))
+            if bgr is None:
+                continue
+            cls = int(p.parent.name)
+            tr_id = int(p.stem.split("_")[1])
+            y_list.append(cls)
+            is_test_list.append((tr_id % 4) == 3)
+
+            cur = bgr
+            imgs["0_Raw"].append(_fixed(cur, target_size))
+
+            # 1. Glare
             t0 = time.perf_counter()
-            if mod.detect(cur)[0]:
-                cur = mod.treat(cur, check_first=False)
-                trig_counts[st_name] += 1
-            time_ms[st_name] += (time.perf_counter() - t0) * 1000.0
-            feats[feat_key].append(_extract_hog_hsv(cur, hog))
+            trig, info = pipe.glare_remover.detect_glare(cur)
+            if trig:
+                cur = pipe.glare_remover.remove_glare(
+                    cur, check_first=True, detection_info=info
+                )
+                trig_counts["glare"] += 1
+            time_ms["glare"] += (time.perf_counter() - t0) * 1000.0
+            imgs["1_+Glare"].append(_fixed(cur, target_size))
 
-        # 8. Letterbox Resize + Box-Masked HSV
-        t0 = time.perf_counter()
-        cur, box = pipe.resizer.treat(cur, check_first=True, return_box=True)
-        if box != (0, target_size, 0, target_size):
-            trig_counts["resize"] += 1
-        elif bgr.shape[:2] != (target_size, target_size):
-            trig_counts["resize"] += 1
-        time_ms["resize"] += (time.perf_counter() - t0) * 1000.0
-        feats["8_+Letterbox"].append(
-            _extract_hog_hsv(cur, hog, valid_box=box, target_size=target_size)
-        )
+            # 2. Occlusion
+            t0 = time.perf_counter()
+            occ_trig, info = pipe.occlusion_remover.detect_occlusion(cur)
+            if occ_trig:
+                cur = pipe.occlusion_remover.remove_occlusion(
+                    cur, check_first=True, detection_info=info
+                )
+                trig_counts["occlusion"] += 1
+            time_ms["occlusion"] += (time.perf_counter() - t0) * 1000.0
+            imgs["2_+Occlusion"].append(_fixed(cur, target_size))
 
-        if (idx + 1) % 2000 == 0:
-            print(f"  processed {idx + 1}/{len(paths)}...", flush=True)
+            # 3. Rain (raw-gated when occlusion triggered)
+            t0 = time.perf_counter()
+            r_trig, info = pipe.rain_remover.detect_rain(cur)
+            if r_trig and occ_trig:
+                r_trig = pipe.rain_remover.detect_rain(bgr)[0]
+            if r_trig:
+                cur = pipe.rain_remover.remove_rain(
+                    cur, check_first=False, detection_info=info
+                )
+                trig_counts["rain"] += 1
+            time_ms["rain"] += (time.perf_counter() - t0) * 1000.0
+            imgs["3_+Rain"].append(_fixed(cur, target_size))
 
-    total_s = time.perf_counter() - t_all
+            # 4-7. White Balance -> Gamma -> Contrast -> Sharpen
+            tail = (
+                ("white_balance", "4_+WhiteBalance", pipe.white_balancer),
+                ("gamma", "5_+Gamma", pipe.gamma_corrector),
+                ("contrast", "6_+Contrast", pipe.contrast_enhancer),
+                ("sharpen", "7_+Sharpen", pipe.sharpener),
+            )
+            for st_name, feat_key, mod in tail:
+                t0 = time.perf_counter()
+                if mod.detect(cur)[0]:
+                    cur = mod.treat(cur, check_first=False)
+                    trig_counts[st_name] += 1
+                time_ms[st_name] += (time.perf_counter() - t0) * 1000.0
+                imgs[feat_key].append(_fixed(cur, target_size))
+
+            # second-stage crop (test split + training trigger classes for Stage-2 specialist)
+            need_s2 = is_test_list[-1] or (cls in refiner.TRIGGER_CLASSES)
+            stage2_imgs.append(refiner.crop(cur) if need_s2 else None)
+
+            # 8. Letterbox Resize
+            t0 = time.perf_counter()
+            cur, box = pipe.resizer.treat(cur, check_first=True, return_box=True)
+            if box != (0, target_size, 0, target_size):
+                trig_counts["resize"] += 1
+            elif bgr.shape[:2] != (target_size, target_size):
+                trig_counts["resize"] += 1
+            time_ms["resize"] += (time.perf_counter() - t0) * 1000.0
+            imgs["8_+Letterbox"].append(_fixed(cur, target_size))
+
+            if (idx + 1) % 2000 == 0:
+                print(f"  processed {idx + 1}/{len(paths)}...", flush=True)
+
+        total_s = time.perf_counter() - t_all
+        if cache_file is not None:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            zero_crop = np.zeros((target_size, target_size, 3), dtype=np.uint8)
+            s2_arr = np.stack([c if c is not None else zero_crop for c in stage2_imgs], axis=0)
+            s2_has = np.array([c is not None for c in stage2_imgs], dtype=bool)
+            payload = {
+                "stage2_imgs": s2_arr,
+                "stage2_has": s2_has,
+                "y": np.array(y_list, dtype=np.int32),
+                "is_test": np.array(is_test_list, dtype=bool),
+                "total_s": np.array(total_s, dtype=np.float64),
+            }
+            for k in stage_keys:
+                payload[f"imgs_{k}"] = np.stack(imgs[k], axis=0)
+            for k in STAGE_NAMES:
+                payload[f"trig_{k}"] = np.array(trig_counts[k], dtype=np.int64)
+                payload[f"time_{k}"] = np.array(time_ms[k], dtype=np.float64)
+            np.savez(cache_file, **payload)
+            print(f"Saved cleaned stage cache -> {cache_file}")
+
     n_imgs = len(y_list)
     y = np.array(y_list)
     is_test = np.array(is_test_list)
     tr, te = ~is_test, is_test
+    tr_idx, te_idx = np.flatnonzero(tr), np.flatnonzero(te)
 
     print(
         f"\nCompleted {n_imgs} images (train={int(tr.sum())}, test={int(te.sum())}) "
@@ -461,23 +589,85 @@ def run_evaluation(root: Path, target_size: int = 64) -> None:
         )
     print(f"  {'TOTAL':14s}: {sum_ms:6.2f} ms/img")
 
-    print("\nLinearSVC (C=0.1, track-split) Cumulative Scores:")
+    print(
+        f"\n{MODELS[model_name].title} on [{' + '.join(feature_names)}] "
+        f"(track-split) Cumulative Scores:"
+    )
     print(
         f"{'Stage':18s} | {'Acc':>7s} | {'wF1':>7s} | {'MacroF1':>7s} | "
         f"Per-Class F1 [0, 1, 2, 3, 4]"
     )
     print("-" * 82)
+    cms: Dict[str, np.ndarray] = {}
     for key in stage_keys:
-        X = np.stack(feats[key])
-        clf = LinearSVC(C=0.1, dual=False, max_iter=3000, random_state=42)
-        clf.fit(X[tr], y[tr])
-        pred = clf.predict(X[te])
+        train_imgs = [imgs[key][i] for i in tr_idx]
+        test_imgs = [imgs[key][i] for i in te_idx]
+        # fresh extractors per stage, fitted on the train split only (matters for SIFT)
+        extractors = [FEATURES[n]() for n in feature_names]
+        X_tr = np.hstack([e.fit_transform(train_imgs) for e in extractors])
+        X_te = np.hstack([e.transform(test_imgs) for e in extractors])
+        clf = MODELS[model_name]().fit(X_tr, y[tr])
+        pred = clf.predict(X_te)
+        if key == stage_keys[-1]:
+            final_clf, final_ext, final_pred, final_Xte = clf, extractors, pred, X_te
         acc = accuracy_score(y[te], pred)
         wf1 = f1_score(y[te], pred, average="weighted")
         mf1 = f1_score(y[te], pred, average="macro")
         cf1 = [round(float(v), 4) for v in f1_score(y[te], pred, average=None)]
         print(f"{key:18s} | {acc:7.4f} | {wf1:7.4f} | {mf1:7.4f} | {cf1}")
+        cms[key] = confusion_matrix(y[te], pred, labels=list(CLASS_LABELS))
+        save_confusion_matrix_png(
+            cms[key],
+            f"{MODELS[model_name].title} [{' + '.join(feature_names)}] - {key}\n"
+            f"Acc={acc:.4f}  MacroF1={mf1:.4f}",
+            Path(cm_dir) / f"confusion_{key}.png",
+        )
 
+    # ---- second stage on top of the last stage ----
+    tr_s2_idx = [
+        i for i in tr_idx
+        if (y[i] in SecondStageRefiner.TRIGGER_CLASSES) and (stage2_imgs[i] is not None)
+    ]
+    n_tr_01 = int(np.isin(y[tr], list(SecondStageRefiner.TRIGGER_CLASSES)).sum())
+    crops_tr = [stage2_imgs[i] for i in tr_s2_idx]
+    y_tr_s2 = np.array([y[i] for i in tr_s2_idx], dtype=y.dtype)
+
+    if crops_tr and len(np.unique(y_tr_s2)) >= 2:
+        s2_extractors = [FEATURES[n]() for n in feature_names]
+        X_s2_tr = np.hstack([e.fit_transform(crops_tr) for e in s2_extractors])
+        specialist = MODELS[model_name]().fit(X_s2_tr, y_tr_s2)
+    else:
+        s2_extractors = final_ext
+        specialist = None
+
+    crops_te = [stage2_imgs[i] for i in te_idx]
+    two_stage = TwoStageClassifier(final_clf, specialist=specialist)
+    pred2 = two_stage.predict(final_Xte, make_crop_features(crops_te.__getitem__, s2_extractors))
+    n_trig = int(np.isin(final_pred, two_stage.trigger).sum())
+    n_crop = sum(1 for p, c in zip(final_pred, crops_te) if p in two_stage.trigger and c is not None)
+    key = "9_+TwoStage"
+    acc = accuracy_score(y[te], pred2)
+    wf1 = f1_score(y[te], pred2, average="weighted")
+    mf1 = f1_score(y[te], pred2, average="macro")
+    cf1 = [round(float(v), 4) for v in f1_score(y[te], pred2, average=None)]
+    print(f"{key:18s} | {acc:7.4f} | {wf1:7.4f} | {mf1:7.4f} | {cf1}")
+    print(
+        f"  second stage: train_crops={len(crops_tr)}/{n_tr_01}, triggered={n_trig}, "
+        f"circle_found={n_crop}, changed={(pred2 != final_pred).sum()}"
+    )
+    cms[key] = confusion_matrix(y[te], pred2, labels=list(CLASS_LABELS))
+    save_confusion_matrix_png(
+        cms[key],
+        f"{MODELS[model_name].title} [{' + '.join(feature_names)}] - {key}\n"
+        f"Acc={acc:.4f}  MacroF1={mf1:.4f}",
+        Path(cm_dir) / f"confusion_{key}.png",
+    )
+
+    print("\nConfusion Matrices (rows = true class, cols = predicted class):")
+    for key, cm in cms.items():
+        print(f"\n[{key}]")
+        print(format_confusion_matrix(cm))
+    print(f"\nConfusion matrix PNGs saved -> {cm_dir}/")
 
 def save_showcase_grid(out_path: Path, target_size: int = 64) -> None:
     """Render a multi-row stage-by-stage progression grid across showcase samples."""
@@ -546,7 +736,27 @@ def main() -> None:
     parser.add_argument(
         "--eval",
         action="store_true",
-        help="Run full-dataset progressive LinearSVC benchmark",
+        help="Run full-dataset progressive benchmark",
+    )
+    parser.add_argument(
+        "--features", nargs="+", default=["hog", "hsv"], choices=list(FEATURES),
+        help="Feature extractors to concatenate for --eval",
+    )
+    parser.add_argument(
+        "--model", default="svm", choices=list(MODELS),
+        help="Classifier used by --eval",
+    )
+    parser.add_argument(
+        "--report", type=Path, default=None,
+        help="Text file for the --eval terminal output (default: <model>_<features>.txt)",
+    )
+    parser.add_argument(
+        "--cm-dir", type=Path, default=None,
+        help="Directory for confusion matrix PNGs (default: confusion_matrices_<model>_<features>)",
+    )
+    parser.add_argument(
+        "--cache", type=Path, default=None,
+        help="Optional .npz path to cache/reuse cleaned stage images across --eval runs",
     )
     args = parser.parse_args()
 
@@ -584,7 +794,15 @@ def main() -> None:
         return
 
     if args.eval:
-        run_evaluation(args.root, target_size=args.target_size)
+        run_evaluation(
+            args.root,
+            target_size=args.target_size,
+            feature_names=tuple(args.features),
+            model_name=args.model,
+            report_path=args.report,
+            cm_dir=args.cm_dir,
+            cache_path=args.cache,
+        )
         return
 
     parser.print_help()

@@ -97,9 +97,12 @@ class CircleDetector:
             return img
         return img[y0:y1, x0:x1]
 
-    def process(self, filename):
+    def process(self, source, inner_ratio=None, display=True):
         '''loads an image, detects the circle and crops it in original coordinates; falls back to [src] on miss, or None if the image can't be opened'''
-        src = cv.imread(filename, cv.IMREAD_COLOR)
+        if isinstance(source, np.ndarray):
+            src = source
+        else:
+            src = cv.imread(str(source), cv.IMREAD_COLOR)
         if src is None:
             return None
 
@@ -111,7 +114,7 @@ class CircleDetector:
 
         circles = self.detect(gray)
 
-        detected = src.copy()
+        detected = src.copy() if display else None
         crops = []
 
         if circles is not None:
@@ -121,11 +124,21 @@ class CircleDetector:
                 ox = int(round((float(x) - pad_x) / scale))
                 oy = int(round((float(y) - pad_y) / scale))
                 orad = max(int(round(float(r) / scale)), 1)
-                cv.circle(detected, (ox, oy), 1, (255, 0, 255), thickness)       # center
-                cv.circle(detected, (ox, oy), orad, (255, 0, 255), thickness)    # outline
-                crops.append(self.crop_circle(src, ox, oy, orad, pad=pad_orig))
+                if display:
+                    cv.circle(detected, (ox, oy), 1, (255, 0, 255), thickness)       # center
+                    cv.circle(detected, (ox, oy), orad, (255, 0, 255), thickness)    # outline
+                if inner_ratio is None:
+                    crops.append(self.crop_circle(src, ox, oy, orad, pad=pad_orig))
+                else:
+                    half = int(round(inner_ratio * orad))
+                    h, w = src.shape[:2]
+                    x0, y0 = max(ox - half, 0), max(oy - half, 0)
+                    x1, y1 = min(ox + half, w), min(oy + half, h)
+                    ok = (x1 - x0 >= 4) and (y1 - y0 >= 4)
+                    crops.append(src[y0:y1, x0:x1] if ok else src)
         else:
-            print('No circles detected')
+            if display:
+                print('No circles detected')
             crops.append(src)
 
         return src, detected, crops
