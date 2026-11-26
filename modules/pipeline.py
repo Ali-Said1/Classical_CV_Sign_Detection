@@ -23,18 +23,26 @@ import time
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import cv2
-import matplotlib
 import numpy as np
 
-if (
-    "--save" in sys.argv
-    or "--save-grid" in sys.argv
-    or "--eval" in sys.argv
-    or (not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"))
-):
-    matplotlib.use("Agg")
 
-import matplotlib.pyplot as plt
+def _import_pyplot():
+    """Import matplotlib lazily with Agg backend in headless/batch modes."""
+    import matplotlib
+
+    if (
+        "--save" in sys.argv
+        or "--save-grid" in sys.argv
+        or "--eval" in sys.argv
+        or (not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"))
+    ):
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    return plt
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 from .contrast import ContrastEnhancer, LuminanceGammaCorrector
 from .glare_remover import IterativeGammaGlareRemover
@@ -74,13 +82,13 @@ FEATURES = {
 MODELS = {"svm": SVMClassifier, "hgb": HGBClassifier, "rf": RFClassifier}
 
 SHOWCASE_SAMPLES: Tuple[Tuple[str, Path], ...] = (
-    ("Glare (Class 1)", Path("Training Set/1/00001_00004_00018.png")),
-    ("Dark Occlusion (Class 0)", Path("Training Set/0/00000_00000_00024.png")),
-    ("Soft Shadow (Class 2)", Path("Training Set/2/00010_00000_00025.png")),
-    ("Rain Streaks (Class 1)", Path("Training Set/1/00001_00002_00000.png")),
-    ("Rain Streaks (Class 2)", Path("Training Set/2/00010_00005_00005.png")),
-    ("Dark Underexposed (Class 3)", Path("Training Set/3/00011_00001_00002.png")),
-    ("Clean Control (Class 4)", Path("Training Set/4/00035_00001_00010.png")),
+    ("Glare (Class 1)", REPO_ROOT / "Training Set/1/00001_00004_00018.png"),
+    ("Dark Occlusion (Class 0)", REPO_ROOT / "Training Set/0/00000_00000_00024.png"),
+    ("Soft Shadow (Class 2)", REPO_ROOT / "Training Set/2/00010_00000_00025.png"),
+    ("Rain Streaks (Class 1)", REPO_ROOT / "Training Set/1/00001_00002_00000.png"),
+    ("Rain Streaks (Class 2)", REPO_ROOT / "Training Set/2/00010_00005_00005.png"),
+    ("Dark Underexposed (Class 3)", REPO_ROOT / "Training Set/3/00011_00001_00002.png"),
+    ("Clean Control (Class 4)", REPO_ROOT / "Training Set/4/00035_00001_00010.png"),
 )
 
 STAGE_NAMES: Tuple[str, ...] = (
@@ -92,6 +100,18 @@ STAGE_NAMES: Tuple[str, ...] = (
     "contrast",
     "sharpen",
     "resize",
+)
+
+STAGE_KEYS: Tuple[str, ...] = (
+    "0_Raw",
+    "1_+Glare",
+    "2_+Occlusion",
+    "3_+Rain",
+    "4_+WhiteBalance",
+    "5_+Gamma",
+    "6_+Contrast",
+    "7_+Sharpen",
+    "8_+Letterbox",
 )
 
 
@@ -404,10 +424,8 @@ def _run_evaluation_impl(
     """
     from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 
-    stage_keys = [
-        "0_Raw", "1_+Glare", "2_+Occlusion", "3_+Rain", "4_+WhiteBalance",
-        "5_+Gamma", "6_+Contrast", "7_+Sharpen", "8_+Letterbox",
-    ]
+    _import_pyplot()
+    stage_keys = list(STAGE_KEYS)
     cache_file = Path(cache_path) if cache_path is not None else None
 
     if cache_file is not None and cache_file.is_file():
@@ -686,6 +704,7 @@ def save_showcase_grid(out_path: Path, target_size: int = 64) -> None:
         print("No showcase images found.")
         return
 
+    plt = _import_pyplot()
     n_cols = len(rows[0][1])
     fig, axes = plt.subplots(
         len(rows), n_cols, figsize=(2.05 * n_cols, 2.2 * len(rows))
@@ -710,7 +729,10 @@ def main() -> None:
         description="Run, visualize, or benchmark the full 8-stage SignCleaningPipeline."
     )
     parser.add_argument(
-        "--root", type=Path, default=Path("Training Set"), help="Dataset root directory"
+        "--root",
+        type=Path,
+        default=REPO_ROOT / "Training Set",
+        help="Dataset root directory",
     )
     parser.add_argument(
         "--target-size",
@@ -781,6 +803,7 @@ def main() -> None:
             )
         print(f"  Total time    : {total_ms:.2f} ms")
         if args.save is not None:
+            plt = _import_pyplot()
             fig, axes = plt.subplots(1, len(stages), figsize=(2.1 * len(stages), 2.5))
             for ax, st, ttl in zip(axes, stages, titles):
                 ax.imshow(st)
