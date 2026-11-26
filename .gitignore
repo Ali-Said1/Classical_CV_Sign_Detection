@@ -2,8 +2,25 @@ Training\ Set/
 
 # Python
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
 .ipynb_checkpoints/
+
+# Generated outputs and local evaluation logs
+predictions.csv
+confusion_matrices*/
+svm_*.txt
+hgb_*.txt
+rf_*.txt
+ensemble_*.txt
+failed_images.txt
 
 # OS / editor
 .DS_Store
@@ -14,3 +31,5 @@ Thumbs.db
 # Secrets
 *.token
 .env
+
+ignore/

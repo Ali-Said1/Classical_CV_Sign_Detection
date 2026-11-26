@@ -1,98 +1,191 @@
 """
-predict.py  —  YOUR TEAM'S PREDICTION SCRIPT  (the ONLY file you implement)
-============================================================================
-Your team keeps a PRIVATE GitHub repo. At its root:
-    predict.py                        <-- THIS FILE (implement the CLI below)
-    Image_Processing_Grading.ipynb    <-- the grading notebook (submit as-is)
-    req.txt                           <-- (optional) extra pip packages
-    ... any other .py / model files your script needs
+predict.py  —  Grading CLI Entry Point
+======================================
+Loads our trained classical CV + ML model bundle and generates deterministic
+class predictions for every `.png` image in `--input-dir`.
 
-You submit ONLY the notebook: fill the TEAM cell with your team number, member
-names + IDs, the repo URL and a read-only GitHub PAT (fine-grained, scope
-Contents: Read on that repo). The grader clones your repo with the PAT and runs:
-
-    python predict.py --input-dir <test images folder> --output-csv predictions.csv
-
-predictions.csv MUST have exactly two columns:
-
-    file_name,class
-
-  - file_name : the image file name exactly as it appears in --input-dir
-  - class     : your predicted class label (a string)
-
-The grader never gives you the labels. It compares your predictions against
-the ground truth and computes the team's Accuracy + F1.
+Usage:
+    python predict.py --input-dir <test photos folder> --output-csv predictions.csv
 """
 
+from __future__ import annotations
+
 import argparse
-import pathlib
+import csv
+import gzip
+from pathlib import Path
 import sys
 import tempfile
+from typing import Any, Dict, List
 import zipfile
 
 import cv2
 import joblib
 import numpy as np
 
-SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(SCRIPT_DIR))
+SCRIPT_DIR = Path(__file__).resolve().parent
+for _extra_path in (SCRIPT_DIR / "modules", SCRIPT_DIR):
+    _s = str(_extra_path)
+    if _s not in sys.path:
+        sys.path.insert(0, _s)
 
-import _model  # class used by the dev/test mock model; replace with your own imports
-
-
-def preprocess_image(img):
-    # ------------------------------------------------------------------ #
-    #  <<< REPLACE THIS PLACEHOLDER WITH YOUR TEAM'S PREPROCESSING >>>   #
-    #  Must return the feature vector your model.predict() expects.      #
-    # ------------------------------------------------------------------ #
-    resized = cv2.resize(img, (32, 32))          # 32 x 32 x 3
-    normalized = resized.astype(np.float32) / 255.0
-    return normalized.flatten()
+MODEL_CANDIDATES = (
+    SCRIPT_DIR / "model" / "model_bundle.joblib",
+    SCRIPT_DIR / "model" / "model_bundle.joblib.gz",
+    SCRIPT_DIR / "model" / "model_bundle.zip",
+)
 
 
-def load_model():
-    """Dev/test example: loads the model file inside model.zip (repo root).
-    Replace with however YOUR script loads your trained model."""
-    zipped = SCRIPT_DIR / "model.zip"
-    assert zipped.is_file(), "model.zip not found in the repo root"
-    with tempfile.TemporaryDirectory() as tmp:
-        with zipfile.ZipFile(zipped) as zf:
-            zf.extractall(tmp)
-        root = pathlib.Path(tmp)
-        cands = [p for p in root.rglob("*")
-                 if p.is_file() and p.suffix in (".joblib", ".pkl", ".pickle")
-                 and "__MACOSX" not in p.parts]
-        assert cands, "no model file (.joblib/.pkl/.pickle) inside model.zip"
-        cands.sort(key=lambda p: (len(p.parts), p.name))
-        return joblib.load(str(cands[0]))
+def _to_size(bgr: np.ndarray, size: int) -> np.ndarray:
+    """Return a uniform `(size, size, 3)` BGR image."""
+    if bgr.shape[:2] == (size, size):
+        return bgr
+    return cv2.resize(bgr, (size, size), interpolation=cv2.INTER_AREA)
 
 
-def main():
-    ap = argparse.ArgumentParser(description="predict images -> predictions.csv")
-    ap.add_argument("--input-dir", required=True,
-                    help="folder with the test images to classify")
-    ap.add_argument("--output-csv", required=True,
-                    help="path of the predictions.csv you write (file_name,class)")
-    args = ap.parse_args()
+def load_bundle() -> Dict[str, Any]:
+    """Load our serialized model bundle (`.joblib`, `.joblib.gz`, or `.zip`)."""
+    model_path = next((p for p in MODEL_CANDIDATES if p.is_file()), None)
+    if model_path is None:
+        raise FileNotFoundError(
+            "Trained model bundle not found. Expected one of: "
+            + ", ".join(str(p.relative_to(SCRIPT_DIR)) for p in MODEL_CANDIDATES)
+        )
 
-    in_dir = pathlib.Path(args.input_dir)
-    assert in_dir.is_dir(), f"input dir not found: {in_dir}"
+    name = model_path.name.lower()
+    if name.endswith(".zip"):
+        with tempfile.TemporaryDirectory() as tmp:
+            with zipfile.ZipFile(model_path) as zf:
+                zf.extractall(tmp)
+            cands = sorted(
+                p
+                for p in Path(tmp).rglob("*")
+                if p.is_file()
+                and "__MACOSX" not in p.parts
+                and not p.name.startswith("._")
+                and p.name.lower().endswith((".joblib", ".joblib.gz"))
+            )
+            if not cands:
+                raise FileNotFoundError(f"No .joblib bundle inside {model_path}")
+            inner = cands[0]
+            if inner.name.lower().endswith(".gz"):
+                with gzip.open(inner, "rb") as f:
+                    return joblib.load(f)
+            return joblib.load(str(inner))
 
-    model = load_model()
+    if name.endswith(".gz"):
+        with gzip.open(model_path, "rb") as f:
+            return joblib.load(f)
 
-    exts = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
-    files = sorted(p for p in in_dir.iterdir()
-                   if p.is_file() and p.suffix.lower() in exts)
+    return joblib.load(str(model_path))
 
-    with open(args.output_csv, "w", newline="", encoding="utf-8") as f:
-        f.write("file_name,class\n")
-        for p in files:
-            data = np.fromfile(str(p), dtype=np.uint8)
-            img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-            assert img is not None, f"could not read image: {p}"
-            feat = np.asarray(preprocess_image(img)).reshape(1, -1)
-            lbl = str(model.predict(feat)[0])
-            f.write(f"{p.name},{lbl}\n")
+
+def load_png_files(input_dir: Path) -> List[Path]:
+    """Return sorted regular `.png` files directly inside `input_dir`."""
+    return sorted(
+        (
+            p
+            for p in input_dir.iterdir()
+            if p.is_file()
+            and p.name.lower().endswith(".png")
+            and not p.name.startswith("._")
+        ),
+        key=lambda p: p.name,
+    )
+
+
+def read_bgr_image(path: Path) -> np.ndarray:
+    """Read an image safely into 3-channel uint8 BGR."""
+    data = np.fromfile(str(path), dtype=np.uint8)
+    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError(f"Could not decode PNG image: {path}")
+    return img
+
+
+def predict_images(bundle: Dict[str, Any], raw_imgs: List[np.ndarray]) -> List[int]:
+    """Run SignCleaningPipeline -> feature extraction -> classifier."""
+    if not raw_imgs:
+        return []
+
+    from modules.pipeline import SignCleaningPipeline
+
+    clf = bundle["classifier"]
+    extractors = bundle["extractors"]
+    target_size = int(bundle.get("target_size", 64))
+    pipe = bundle.get("pipeline")
+    if pipe is None:
+        pipe_kw = bundle.get("pipeline_kwargs")
+        pipe = (
+            SignCleaningPipeline(**pipe_kw)
+            if pipe_kw is not None
+            else SignCleaningPipeline(target_size=target_size)
+        )
+
+    two_stage = bundle.get("two_stage")
+    s2_extractors = bundle.get("s2_extractors")
+
+    if two_stage is not None and s2_extractors is not None:
+        from modules.pipeline import SecondStageRefiner, make_crop_features
+
+        refiner = SecondStageRefiner(
+            pipe, inner_ratio=float(bundle.get("inner_ratio", 0.75))
+        )
+        pre_imgs = [pipe.treat(im, skip_resize=True) for im in raw_imgs]
+        cleaned = [
+            _to_size(pipe.resizer.treat(im, check_first=True), target_size)
+            for im in pre_imgs
+        ]
+        X = np.hstack([ext.transform(cleaned) for ext in extractors])
+        preds = two_stage.predict(
+            X,
+            make_crop_features(lambda i: refiner.crop(pre_imgs[i]), s2_extractors),
+        )
+    else:
+        cleaned = [_to_size(pipe.treat(im), target_size) for im in raw_imgs]
+        X = np.hstack([ext.transform(cleaned) for ext in extractors])
+        preds = clf.predict(X)
+
+    return [int(str(p).strip()) for p in preds]
+
+
+def write_predictions_csv(
+    output_csv: Path, files: List[Path], preds: List[int]
+) -> None:
+    """Write deterministic `file_name,class` predictions CSV."""
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_csv, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(["file_name", "class"])
+        for path, pred in zip(files, preds):
+            writer.writerow([path.name, pred])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Predict traffic-sign classes for all .png images in --input-dir."
+    )
+    parser.add_argument(
+        "--input-dir",
+        required=True,
+        help="Folder containing test .png images to classify",
+    )
+    parser.add_argument(
+        "--output-csv",
+        required=True,
+        help="Destination CSV path (columns: file_name,class)",
+    )
+    args = parser.parse_args()
+
+    in_dir = Path(args.input_dir)
+    if not in_dir.is_dir():
+        raise FileNotFoundError(f"Input directory not found: {in_dir}")
+
+    files = load_png_files(in_dir)
+    bundle = load_bundle()
+    raw_imgs = [read_bgr_image(p) for p in files]
+    preds = predict_images(bundle, raw_imgs)
+    write_predictions_csv(Path(args.output_csv), files, preds)
 
     print(f"predict.py wrote predictions for {len(files)} images -> {args.output_csv}")
 
