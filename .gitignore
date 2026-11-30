@@ -1,4 +1,8 @@
 Training\ Set/
+archive/
+archive.zip
+gtsrb_clean/
+gtsrb_augmented/
 
 # Python
 __pycache__/

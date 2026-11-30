@@ -61,25 +61,35 @@ from .sharpen import AdaptiveUnsharpEnhancer
 
 
 from features.hog import HOGExtractor
+from features.hog_center import HOGCenterExtractor
 from features.hsv import HSVExtractor
 from features.sift import SIFTExtractor
 from features.advanced_sift import AdvancedSIFTExtractor
 from features.surf import SURFExtractor
 from features.rift import RIFTExtractor
+from features.digit01 import Digit01Extractor
 from models.svm import SVMClassifier
 from models.hgb import HGBClassifier
 from models.rf import RFClassifier
 from models.two_stage import TwoStageClassifier
+from models.ensemble import DEFAULT_ENSEMBLE_FEATURES, EnsembleHelperClassifier
 
 FEATURES = {
     "hog": HOGExtractor,
+    "hog_center": HOGCenterExtractor,
     "hsv": HSVExtractor,
     "sift": SIFTExtractor,
     "adv_sift": AdvancedSIFTExtractor,
     "surf": SURFExtractor,
     "rift": RIFTExtractor,
+    "digit01": Digit01Extractor,
 }
-MODELS = {"svm": SVMClassifier, "hgb": HGBClassifier, "rf": RFClassifier}
+MODELS = {
+    "svm": SVMClassifier,
+    "hgb": HGBClassifier,
+    "rf": RFClassifier,
+    "ensemble": EnsembleHelperClassifier,
+}
 
 SHOWCASE_SAMPLES: Tuple[Tuple[str, Path], ...] = (
     ("Glare (Class 1)", REPO_ROOT / "Training Set/1/00001_00004_00018.png"),
@@ -385,10 +395,29 @@ def make_crop_features(get_crop, extractors):
         return sub, np.hstack([e.transform(crops) for e in extractors])
     return provider
 
+def _resolve_eval_features(
+    model_name: str, feature_names: Optional[Tuple[str, ...]]
+) -> Tuple[str, ...]:
+    """Resolve and validate evaluation feature names for the selected model."""
+    resolved = (
+        tuple(feature_names)
+        if feature_names is not None
+        else (tuple(DEFAULT_ENSEMBLE_FEATURES) if model_name == "ensemble" else ("hog", "hsv"))
+    )
+    if model_name == "ensemble":
+        missing = [f for f in DEFAULT_ENSEMBLE_FEATURES if f not in resolved]
+        if missing:
+            raise ValueError(
+                f"Model 'ensemble' requires features {list(DEFAULT_ENSEMBLE_FEATURES)}; "
+                f"missing {missing} in {list(resolved)}."
+            )
+    return resolved
+
+
 def run_evaluation(
     root: Path,
     target_size: int = 64,
-    feature_names: Tuple[str, ...] = ("hog", "hsv"),
+    feature_names: Optional[Tuple[str, ...]] = None,
     model_name: str = "svm",
     report_path: Optional[Path] = None,
     cm_dir: Optional[Path] = None,
@@ -398,6 +427,7 @@ def run_evaluation(
     Run `_run_evaluation_impl` while mirroring everything printed to the terminal
     into a text file named `<model>_<features>.txt` (e.g. svm_hog_hsv.txt).
     """
+    feature_names = _resolve_eval_features(model_name, feature_names)
     tag = f"{model_name}_{'_'.join(feature_names)}"
     report_path = Path(report_path) if report_path else Path(f"{tag}.txt")
     cm_dir = Path(cm_dir) if cm_dir else Path(f"confusion_matrices_{tag}")
@@ -412,7 +442,7 @@ def run_evaluation(
 def _run_evaluation_impl(
     root: Path,
     target_size: int = 64,
-    feature_names: Tuple[str, ...] = ("hog", "hsv"),
+    feature_names: Optional[Tuple[str, ...]] = None,
     model_name: str = "svm",
     cm_dir: Path = Path("confusion_matrices"),
     cache_path: Optional[Path] = None,
@@ -424,6 +454,7 @@ def _run_evaluation_impl(
     """
     from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 
+    feature_names = _resolve_eval_features(model_name, feature_names)
     _import_pyplot()
     stage_keys = list(STAGE_KEYS)
     cache_file = Path(cache_path) if cache_path is not None else None
@@ -622,9 +653,19 @@ def _run_evaluation_impl(
         test_imgs = [imgs[key][i] for i in te_idx]
         # fresh extractors per stage, fitted on the train split only (matters for SIFT)
         extractors = [FEATURES[n]() for n in feature_names]
-        X_tr = np.hstack([e.fit_transform(train_imgs) for e in extractors])
+        blocks_tr = [e.fit_transform(train_imgs) for e in extractors]
+        X_tr = np.hstack(blocks_tr)
         X_te = np.hstack([e.transform(test_imgs) for e in extractors])
-        clf = MODELS[model_name]().fit(X_tr, y[tr])
+        if model_name == "ensemble":
+            view_slices: Dict[str, slice] = {}
+            offset = 0
+            for fn, blk in zip(feature_names, blocks_tr):
+                d = int(blk.shape[1])
+                view_slices[fn] = slice(offset, offset + d)
+                offset += d
+            clf = EnsembleHelperClassifier(view_slices=view_slices).fit(X_tr, y[tr])
+        else:
+            clf = MODELS[model_name]().fit(X_tr, y[tr])
         pred = clf.predict(X_te)
         if key == stage_keys[-1]:
             final_clf, final_ext, final_pred, final_Xte = clf, extractors, pred, X_te
@@ -641,45 +682,50 @@ def _run_evaluation_impl(
             Path(cm_dir) / f"confusion_{key}.png",
         )
 
-    # ---- second stage on top of the last stage ----
-    tr_s2_idx = [
-        i for i in tr_idx
-        if (y[i] in SecondStageRefiner.TRIGGER_CLASSES) and (stage2_imgs[i] is not None)
-    ]
-    n_tr_01 = int(np.isin(y[tr], list(SecondStageRefiner.TRIGGER_CLASSES)).sum())
-    crops_tr = [stage2_imgs[i] for i in tr_s2_idx]
-    y_tr_s2 = np.array([y[i] for i in tr_s2_idx], dtype=y.dtype)
-
-    if crops_tr and len(np.unique(y_tr_s2)) >= 2:
-        s2_extractors = [FEATURES[n]() for n in feature_names]
-        X_s2_tr = np.hstack([e.fit_transform(crops_tr) for e in s2_extractors])
-        specialist = MODELS[model_name]().fit(X_s2_tr, y_tr_s2)
+    if model_name == "ensemble":
+        print(
+            "\nSkipping 9_+TwoStage: 'ensemble' already includes the built-in Digit01 {0 vs 1} helper specialist."
+        )
     else:
-        s2_extractors = final_ext
-        specialist = None
+        # ---- second stage on top of the last stage ----
+        tr_s2_idx = [
+            i for i in tr_idx
+            if (y[i] in SecondStageRefiner.TRIGGER_CLASSES) and (stage2_imgs[i] is not None)
+        ]
+        n_tr_01 = int(np.isin(y[tr], list(SecondStageRefiner.TRIGGER_CLASSES)).sum())
+        crops_tr = [stage2_imgs[i] for i in tr_s2_idx]
+        y_tr_s2 = np.array([y[i] for i in tr_s2_idx], dtype=y.dtype)
 
-    crops_te = [stage2_imgs[i] for i in te_idx]
-    two_stage = TwoStageClassifier(final_clf, specialist=specialist)
-    pred2 = two_stage.predict(final_Xte, make_crop_features(crops_te.__getitem__, s2_extractors))
-    n_trig = int(np.isin(final_pred, two_stage.trigger).sum())
-    n_crop = sum(1 for p, c in zip(final_pred, crops_te) if p in two_stage.trigger and c is not None)
-    key = "9_+TwoStage"
-    acc = accuracy_score(y[te], pred2)
-    wf1 = f1_score(y[te], pred2, average="weighted")
-    mf1 = f1_score(y[te], pred2, average="macro")
-    cf1 = [round(float(v), 4) for v in f1_score(y[te], pred2, average=None)]
-    print(f"{key:18s} | {acc:7.4f} | {wf1:7.4f} | {mf1:7.4f} | {cf1}")
-    print(
-        f"  second stage: train_crops={len(crops_tr)}/{n_tr_01}, triggered={n_trig}, "
-        f"circle_found={n_crop}, changed={(pred2 != final_pred).sum()}"
-    )
-    cms[key] = confusion_matrix(y[te], pred2, labels=list(CLASS_LABELS))
-    save_confusion_matrix_png(
-        cms[key],
-        f"{MODELS[model_name].title} [{' + '.join(feature_names)}] - {key}\n"
-        f"Acc={acc:.4f}  MacroF1={mf1:.4f}",
-        Path(cm_dir) / f"confusion_{key}.png",
-    )
+        if crops_tr and len(np.unique(y_tr_s2)) >= 2:
+            s2_extractors = [FEATURES[n]() for n in feature_names]
+            X_s2_tr = np.hstack([e.fit_transform(crops_tr) for e in s2_extractors])
+            specialist = MODELS[model_name]().fit(X_s2_tr, y_tr_s2)
+        else:
+            s2_extractors = final_ext
+            specialist = None
+
+        crops_te = [stage2_imgs[i] for i in te_idx]
+        two_stage = TwoStageClassifier(final_clf, specialist=specialist)
+        pred2 = two_stage.predict(final_Xte, make_crop_features(crops_te.__getitem__, s2_extractors))
+        n_trig = int(np.isin(final_pred, two_stage.trigger).sum())
+        n_crop = sum(1 for p, c in zip(final_pred, crops_te) if p in two_stage.trigger and c is not None)
+        key = "9_+TwoStage"
+        acc = accuracy_score(y[te], pred2)
+        wf1 = f1_score(y[te], pred2, average="weighted")
+        mf1 = f1_score(y[te], pred2, average="macro")
+        cf1 = [round(float(v), 4) for v in f1_score(y[te], pred2, average=None)]
+        print(f"{key:18s} | {acc:7.4f} | {wf1:7.4f} | {mf1:7.4f} | {cf1}")
+        print(
+            f"  second stage: train_crops={len(crops_tr)}/{n_tr_01}, triggered={n_trig}, "
+            f"circle_found={n_crop}, changed={(pred2 != final_pred).sum()}"
+        )
+        cms[key] = confusion_matrix(y[te], pred2, labels=list(CLASS_LABELS))
+        save_confusion_matrix_png(
+            cms[key],
+            f"{MODELS[model_name].title} [{' + '.join(feature_names)}] - {key}\n"
+            f"Acc={acc:.4f}  MacroF1={mf1:.4f}",
+            Path(cm_dir) / f"confusion_{key}.png",
+        )
 
     print("\nConfusion Matrices (rows = true class, cols = predicted class):")
     for key, cm in cms.items():
@@ -761,8 +807,11 @@ def main() -> None:
         help="Run full-dataset progressive benchmark",
     )
     parser.add_argument(
-        "--features", nargs="+", default=["hog", "hsv"], choices=list(FEATURES),
-        help="Feature extractors to concatenate for --eval",
+        "--features", nargs="+", default=None, choices=list(FEATURES),
+        help=(
+            "Feature extractors to concatenate for --eval "
+            "(default: hog hog_center sift digit01 for ensemble, hog hsv otherwise)"
+        ),
     )
     parser.add_argument(
         "--model", default="svm", choices=list(MODELS),
@@ -820,7 +869,7 @@ def main() -> None:
         run_evaluation(
             args.root,
             target_size=args.target_size,
-            feature_names=tuple(args.features),
+            feature_names=tuple(args.features) if args.features is not None else None,
             model_name=args.model,
             report_path=args.report,
             cm_dir=args.cm_dir,

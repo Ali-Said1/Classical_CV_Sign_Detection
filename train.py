@@ -6,13 +6,18 @@ stage 8 = 8_+Letterbox, the full 8-stage SignCleaningPipeline), extracts the
 chosen classical CV features, fits the selected classifier, and saves a single
 self-contained bundle artifact ready for `predict.py`.
 
-Default configuration (best validated Stage-1 model: Acc=0.9869, MacroF1=0.9616):
+Examples:
+    # Train our winning Ensemble (HGB+LR + Digit01 Helper) strictly on gtsrb_augmented/:
+    python train.py --root gtsrb_augmented --model ensemble --exclude-test-tracks --eval-root "Training Set"
+
+    # Train standard HGB + HOG + SIFT:
     python train.py --model hgb --features hog sift --stage 8
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import gzip
 from pathlib import Path
 import platform
@@ -32,6 +37,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from models.ensemble import DEFAULT_ENSEMBLE_FEATURES, EnsembleHelperClassifier
 from models.two_stage import TwoStageClassifier
 from modules.pipeline import (
     FEATURES,
@@ -66,6 +72,44 @@ def pipeline_kwargs_for_stage(stage: int, target_size: int) -> Dict[str, Any]:
     }
 
 
+_W_PIPE = None
+_W_REF = None
+_W_TSIZE = 64
+
+
+def _init_clean_worker(pipe_kwargs: Dict[str, Any], need_two_stage: bool, target_size: int) -> None:
+    global _W_PIPE, _W_REF, _W_TSIZE
+    cv2.setNumThreads(0)
+    _W_TSIZE = int(target_size)
+    _W_PIPE = SignCleaningPipeline(**pipe_kwargs)
+    _W_REF = SecondStageRefiner(_W_PIPE) if need_two_stage else None
+
+
+def _clean_path_worker(p_str: str) -> Optional[Tuple[int, bool, np.ndarray, Optional[np.ndarray]]]:
+    p = Path(p_str)
+    raw = np.fromfile(p_str, dtype=np.uint8)
+    bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+    if bgr is None:
+        return None
+    cls = int(p.parent.name)
+    tr_id = int(p.stem.split("_")[1])
+    is_te = (tr_id % 4) == 3
+
+    if _W_REF is not None and (is_te or cls in _W_REF.TRIGGER_CLASSES):
+        pre = _W_PIPE.treat(bgr, skip_resize=True)
+        s2_crop = _W_REF.crop(pre)
+        cleaned = (
+            _W_PIPE.resizer.treat(pre, check_first=True)
+            if _W_PIPE.enable_resize
+            else pre
+        )
+    else:
+        s2_crop = None
+        cleaned = _W_PIPE.treat(bgr)
+
+    return cls, is_te, _fixed(cleaned, _W_TSIZE), s2_crop
+
+
 def _load_or_clean_dataset(
     root: Path,
     stage: int,
@@ -73,22 +117,29 @@ def _load_or_clean_dataset(
     pipe_kwargs: Dict[str, Any],
     need_two_stage: bool,
     cache_path: Optional[Path],
+    workers: int = 1,
 ) -> Tuple[List[np.ndarray], np.ndarray, np.ndarray, Optional[List[Optional[np.ndarray]]]]:
-    """Return `(cleaned_imgs, y, is_test, stage2_imgs)` from cache or `--root`."""
+    """Return `(cleaned_imgs, y, is_test, stage2_imgs)` from `.npz` cache or `--root`."""
     stage_key = STAGE_KEYS[stage]
 
     if cache_path is not None and cache_path.is_file():
         print(f"Loading stage '{stage_key}' from cache -> {cache_path}")
         data = np.load(cache_path, allow_pickle=False)
-        arr_key = f"imgs_{stage_key}"
-        if arr_key not in data:
-            raise KeyError(f"Cache {cache_path} does not contain '{arr_key}'.")
-        imgs = list(data[arr_key])
+        if "imgs" in data and f"imgs_{stage_key}" not in data:
+            if stage != 8:
+                raise KeyError(f"Cache {cache_path} only holds stage 8 ('imgs'), requested stage {stage}.")
+            imgs = list(data["imgs"])
+            is_test = data["is_test_track"].astype(bool) if "is_test_track" in data else data["is_test"].astype(bool)
+        else:
+            arr_key = f"imgs_{stage_key}"
+            if arr_key not in data:
+                raise KeyError(f"Cache {cache_path} does not contain '{arr_key}'.")
+            imgs = list(data[arr_key])
+            is_test = data["is_test"].astype(bool)
         y = data["y"].astype(np.int32)
-        is_test = data["is_test"].astype(bool)
 
         stage2_imgs: Optional[List[Optional[np.ndarray]]] = None
-        if need_two_stage:
+        if need_two_stage and "stage2_imgs" in data:
             s2_arr = data["stage2_imgs"]
             s2_has = data["stage2_has"]
             stage2_imgs = [
@@ -100,52 +151,76 @@ def _load_or_clean_dataset(
     if not paths:
         raise FileNotFoundError(f"No dataset PNGs found under {root}")
 
-    pipe = SignCleaningPipeline(**pipe_kwargs)
-    refiner = SecondStageRefiner(pipe) if need_two_stage else None
-
     imgs: List[np.ndarray] = []
     stage2_imgs_list: List[Optional[np.ndarray]] = []
     y_list: List[int] = []
     is_test_list: List[bool] = []
 
-    print(f"Cleaning {len(paths)} images from {root} at stage {stage_key}...", flush=True)
+    print(f"Cleaning {len(paths):,} images from {root} at stage {stage_key} (workers={workers})...", flush=True)
     t0 = time.perf_counter()
-    for idx, p in enumerate(paths):
-        raw = np.fromfile(str(p), dtype=np.uint8)
-        bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
-        if bgr is None:
-            continue
-        cls = int(p.parent.name)
-        tr_id = int(p.stem.split("_")[1])
-        is_te = (tr_id % 4) == 3
 
-        if refiner is not None and (is_te or cls in refiner.TRIGGER_CLASSES):
-            pre = pipe.treat(bgr, skip_resize=True)
-            stage2_imgs_list.append(refiner.crop(pre))
-            cleaned = (
-                pipe.resizer.treat(pre, check_first=True)
-                if pipe.enable_resize
-                else pre
-            )
-        else:
-            if refiner is not None:
-                stage2_imgs_list.append(None)
-            cleaned = pipe.treat(bgr)
+    if workers > 1:
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_clean_worker,
+            initargs=(pipe_kwargs, need_two_stage, target_size),
+        ) as ex:
+            for idx, res in enumerate(ex.map(_clean_path_worker, [str(p) for p in paths], chunksize=64)):
+                if res is not None:
+                    cls, is_te, cl_im, s2_im = res
+                    y_list.append(cls)
+                    is_test_list.append(is_te)
+                    imgs.append(cl_im)
+                    if need_two_stage:
+                        stage2_imgs_list.append(s2_im)
+                if (idx + 1) % 5000 == 0:
+                    print(f"  cleaned {idx + 1:,}/{len(paths):,}...", flush=True)
+    else:
+        pipe = SignCleaningPipeline(**pipe_kwargs)
+        refiner = SecondStageRefiner(pipe) if need_two_stage else None
+        for idx, p in enumerate(paths):
+            raw = np.fromfile(str(p), dtype=np.uint8)
+            bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+            if bgr is None:
+                continue
+            cls = int(p.parent.name)
+            tr_id = int(p.stem.split("_")[1])
+            is_te = (tr_id % 4) == 3
 
-        imgs.append(_fixed(cleaned, target_size))
-        y_list.append(cls)
-        is_test_list.append(is_te)
+            if refiner is not None and (is_te or cls in refiner.TRIGGER_CLASSES):
+                pre = pipe.treat(bgr, skip_resize=True)
+                stage2_imgs_list.append(refiner.crop(pre))
+                cleaned = pipe.resizer.treat(pre, check_first=True) if pipe.enable_resize else pre
+            else:
+                if refiner is not None:
+                    stage2_imgs_list.append(None)
+                cleaned = pipe.treat(bgr)
 
-        if (idx + 1) % 2000 == 0:
-            print(f"  cleaned {idx + 1}/{len(paths)}...", flush=True)
+            imgs.append(_fixed(cleaned, target_size))
+            y_list.append(cls)
+            is_test_list.append(is_te)
+            if (idx + 1) % 2000 == 0:
+                print(f"  cleaned {idx + 1:,}/{len(paths):,}...", flush=True)
 
-    print(f"Cleaned {len(imgs)} images in {time.perf_counter() - t0:.1f}s.")
+    print(f"Cleaned {len(imgs):,} images in {time.perf_counter() - t0:.1f}s.")
     return (
         imgs,
         np.array(y_list, dtype=np.int32),
         np.array(is_test_list, dtype=bool),
         stage2_imgs_list if need_two_stage else None,
     )
+
+
+def _build_classifier(model_name: str, feature_names: Sequence[str], sample_img: np.ndarray, extractors: Sequence[Any]):
+    if model_name != "ensemble":
+        return MODELS[model_name]()
+    view_slices = {}
+    offset = 0
+    for fn, ext in zip(feature_names, extractors):
+        d = int(ext.transform([sample_img]).shape[1])
+        view_slices[fn] = slice(offset, offset + d)
+        offset += d
+    return EnsembleHelperClassifier(view_slices=view_slices)
 
 
 def _fit_bundle_components(
@@ -155,10 +230,10 @@ def _fit_bundle_components(
     feature_names: Sequence[str],
     stage2_imgs: Optional[Sequence[Optional[np.ndarray]]] = None,
 ) -> Tuple[List[Any], Any, Optional[TwoStageClassifier], Optional[List[Any]]]:
-    """Fit feature extractors, Stage-1 classifier, and optional Stage-2 specialist."""
+    """Fit feature extractors, classifier, and optional Hough Stage-2 specialist."""
     extractors = [FEATURES[n]() for n in feature_names]
     X = np.hstack([e.fit_transform(imgs) for e in extractors])
-    clf = MODELS[model_name]().fit(X, y)
+    clf = _build_classifier(model_name, feature_names, imgs[0], extractors).fit(X, y)
 
     if stage2_imgs is None:
         return extractors, clf, None, None
@@ -174,52 +249,19 @@ def _fit_bundle_components(
     if crops and len(np.unique(y_s2)) >= 2:
         s2_extractors = [FEATURES[n]() for n in feature_names]
         X_s2 = np.hstack([e.fit_transform(crops) for e in s2_extractors])
-        specialist = MODELS[model_name]().fit(X_s2, y_s2)
+        specialist = _build_classifier(model_name, feature_names, crops[0], s2_extractors).fit(X_s2, y_s2)
         two_stage = TwoStageClassifier(clf, specialist=specialist)
         return extractors, clf, two_stage, s2_extractors
 
     return extractors, clf, None, None
 
 
-def _run_split_eval(
-    imgs: Sequence[np.ndarray],
-    y: np.ndarray,
-    is_test: np.ndarray,
-    model_name: str,
-    feature_names: Sequence[str],
-    stage2_imgs: Optional[Sequence[Optional[np.ndarray]]],
-) -> None:
-    """Evaluate track split (train: track_id % 4 != 3, test: track_id % 4 == 3)."""
-    tr_idx = np.flatnonzero(~is_test)
-    te_idx = np.flatnonzero(is_test)
-    if tr_idx.size == 0 or te_idx.size == 0:
-        raise ValueError("Cannot run --split-eval: empty train or test split.")
-
-    tr_imgs = [imgs[i] for i in tr_idx]
-    te_imgs = [imgs[i] for i in te_idx]
-    s2_tr = [stage2_imgs[i] for i in tr_idx] if stage2_imgs is not None else None
-
-    t0 = time.perf_counter()
-    exts, clf, two_stage, s2_exts = _fit_bundle_components(
-        tr_imgs, y[tr_idx], model_name, feature_names, stage2_imgs=s2_tr
-    )
-    X_te = np.hstack([e.transform(te_imgs) for e in exts])
-    pred = clf.predict(X_te)
-    if two_stage is not None and s2_exts is not None and stage2_imgs is not None:
-        from modules.pipeline import make_crop_features
-
-        crops_te = [stage2_imgs[i] for i in te_idx]
-        pred = two_stage.predict(X_te, make_crop_features(crops_te.__getitem__, s2_exts))
-
-    dt = time.perf_counter() - t0
-    acc = accuracy_score(y[te_idx], pred)
-    wf1 = f1_score(y[te_idx], pred, average="weighted")
-    mf1 = f1_score(y[te_idx], pred, average="macro")
-    cf1 = [round(float(v), 4) for v in f1_score(y[te_idx], pred, average=None)]
-    print(
-        f"[Split Eval | train={len(tr_idx)}, test={len(te_idx)} | {dt:.1f}s] "
-        f"Acc={acc:.4f} | wF1={wf1:.4f} | MacroF1={mf1:.4f} | PerClass={cf1}"
-    )
+def _print_eval_metrics(tag: str, y_true: np.ndarray, pred: np.ndarray, dt: float) -> None:
+    acc = accuracy_score(y_true, pred)
+    wf1 = f1_score(y_true, pred, average="weighted")
+    mf1 = f1_score(y_true, pred, average="macro")
+    cf1 = [round(float(v), 4) for v in f1_score(y_true, pred, average=None)]
+    print(f"[{tag} | n={len(y_true):,} | {dt:.1f}s] Acc={acc:.4f} | wF1={wf1:.4f} | MacroF1={mf1:.4f} | PerClass={cf1}")
 
 
 def _save_bundle(bundle: Dict[str, Any], out_path: Path, compress: int) -> None:
@@ -245,9 +287,9 @@ def build_parser() -> argparse.ArgumentParser:
         "Pipeline stages (--stage):\n"
         f"{stage_help}\n\n"
         "Examples:\n"
-        "  python train.py --model hgb --features hog sift --stage 8\n"
-        "  python train.py --model hgb --features hog sift --stage 8 --split-eval --cache cache.npz\n"
-        "  python train.py --model svm --features hog hsv --stage 8 --two-stage"
+        "  python train.py --model ensemble --root gtsrb_augmented\n"
+        "  python train.py --model ensemble --root gtsrb_augmented --exclude-test-tracks --eval-root \"Training Set\"\n"
+        "  python train.py --model hgb --features hog sift --stage 8"
     )
     parser = argparse.ArgumentParser(
         description="Train and save the classical CV + ML sign classification bundle.",
@@ -255,69 +297,60 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument(
-        "--model",
-        default="hgb",
-        choices=list(MODELS),
-        help="Classifier family (default: %(default)s)",
+        "--model", default="hgb", choices=list(MODELS),
+        help="Classifier family (default: %(default)s; 'ensemble' uses HGB+LR + Digit01 Helper)",
     )
     parser.add_argument(
-        "--features",
-        nargs="+",
-        default=["hog", "sift"],
-        choices=list(FEATURES),
-        help="Feature extractors to concatenate (default: hog sift)",
+        "--features", nargs="+", default=None, choices=list(FEATURES),
+        help="Feature extractors (default: hog+sift, or hog+hog_center+sift+digit01 for --model ensemble)",
     )
     parser.add_argument(
-        "--stage",
-        type=int,
-        default=8,
-        choices=list(range(len(STAGE_KEYS))),
+        "--stage", type=int, default=8, choices=list(range(len(STAGE_KEYS))),
         help="Cumulative cleaning stage 0..8 to train on (default: 8 = 8_+Letterbox)",
     )
     parser.add_argument(
-        "--root",
-        type=Path,
-        default=SCRIPT_DIR / "Training Set",
+        "--root", type=Path, default=SCRIPT_DIR / "Training Set",
         help="Dataset root directory with class subfolders 0..4 (default: %(default)s)",
     )
     parser.add_argument(
-        "--target-size",
-        type=int,
-        default=64,
+        "--target-size", type=int, default=64,
         help="Square image size used for cleaning & feature extraction (default: %(default)s)",
     )
     parser.add_argument(
-        "--output",
-        type=Path,
-        default=SCRIPT_DIR / "model" / "model_bundle.joblib",
+        "--output", type=Path, default=SCRIPT_DIR / "model" / "model_bundle.joblib",
         help="Output bundle path (.joblib, .joblib.gz, or .zip; default: %(default)s)",
     )
     parser.add_argument(
-        "--compress",
-        type=int,
-        default=3,
-        choices=list(range(10)),
+        "--compress", type=int, default=3, choices=list(range(10)),
         help="Joblib compression level 0..9 (default: %(default)s)",
     )
     parser.add_argument(
-        "--cache",
-        type=Path,
-        default=None,
+        "--cache", type=Path, default=None,
         help="Optional .npz stage cache built by `python -m modules.pipeline --eval --cache ...`",
     )
     parser.add_argument(
-        "--split-eval",
-        action="store_true",
-        help="Evaluate track split (track_id %% 4 == 3) before fitting final bundle",
+        "--workers", type=int, default=6,
+        help="Parallel worker processes for image cleaning when --cache is not used (default: %(default)s)",
     )
     parser.add_argument(
-        "--train-split-only",
-        action="store_true",
-        help="Fit saved bundle on train split (track_id %% 4 != 3) only instead of 100%% of data",
+        "--split-eval", action="store_true",
+        help="Evaluate internal track split (track_id %% 4 == 3) before fitting final bundle",
     )
     parser.add_argument(
-        "--two-stage",
+        "--exclude-test-tracks", "--train-split-only", dest="exclude_test_tracks",
         action="store_true",
+        help="Exclude track_id %% 4 == 3 tracks from training (strict unseen-track evaluation)",
+    )
+    parser.add_argument(
+        "--eval-root", type=Path, default=None,
+        help="Optional separate dataset root to score the fitted bundle against (e.g. 'Training Set')",
+    )
+    parser.add_argument(
+        "--eval-cache", type=Path, default=None,
+        help="Optional .npz cache corresponding to --eval-root",
+    )
+    parser.add_argument(
+        "--two-stage", action="store_true",
         help="Also train and store a binary {0, 1} Hough-crop Stage-2 specialist",
     )
     return parser
@@ -330,7 +363,17 @@ def main() -> None:
     t_start = time.perf_counter()
     stage_key = STAGE_KEYS[args.stage]
     pipe_kwargs = pipeline_kwargs_for_stage(args.stage, args.target_size)
-    feature_names = tuple(args.features)
+    if args.features is not None:
+        feature_names = tuple(args.features)
+    elif args.model == "ensemble":
+        feature_names = DEFAULT_ENSEMBLE_FEATURES
+    else:
+        feature_names = ("hog", "sift")
+
+    if args.model == "ensemble" and not all(req in feature_names for req in DEFAULT_ENSEMBLE_FEATURES):
+        raise ValueError(
+            f"--model ensemble requires features {list(DEFAULT_ENSEMBLE_FEATURES)}, got {list(feature_names)}"
+        )
 
     imgs, y, is_test, stage2_imgs = _load_or_clean_dataset(
         root=args.root,
@@ -339,22 +382,35 @@ def main() -> None:
         pipe_kwargs=pipe_kwargs,
         need_two_stage=args.two_stage,
         cache_path=args.cache,
+        workers=args.workers,
     )
 
     if args.split_eval:
-        _run_split_eval(imgs, y, is_test, args.model, feature_names, stage2_imgs)
+        tr_idx, te_idx = np.flatnonzero(~is_test), np.flatnonzero(is_test)
+        t0 = time.perf_counter()
+        exts_s, clf_s, ts_s, s2_exts_s = _fit_bundle_components(
+            [imgs[i] for i in tr_idx], y[tr_idx], args.model, feature_names,
+            stage2_imgs=([stage2_imgs[i] for i in tr_idx] if stage2_imgs is not None else None),
+        )
+        X_te = np.hstack([e.transform([imgs[i] for i in te_idx]) for e in exts_s])
+        pred = clf_s.predict(X_te)
+        if ts_s is not None and s2_exts_s is not None and stage2_imgs is not None:
+            from modules.pipeline import make_crop_features
+            crops_te = [stage2_imgs[i] for i in te_idx]
+            pred = ts_s.predict(X_te, make_crop_features(crops_te.__getitem__, s2_exts_s))
+        _print_eval_metrics(f"Internal Split Eval (tr={len(tr_idx):,})", y[te_idx], pred, time.perf_counter() - t0)
 
-    if args.train_split_only:
+    if args.exclude_test_tracks:
         fit_idx = np.flatnonzero(~is_test)
         fit_imgs = [imgs[i] for i in fit_idx]
         fit_y = y[fit_idx]
         fit_s2 = [stage2_imgs[i] for i in fit_idx] if stage2_imgs is not None else None
-        split_desc = f"train-split ({len(fit_imgs)}/{len(imgs)} imgs)"
+        split_desc = f"non-test tracks ({len(fit_imgs):,}/{len(imgs):,} imgs)"
     else:
         fit_imgs = imgs
         fit_y = y
         fit_s2 = stage2_imgs
-        split_desc = f"full dataset ({len(fit_imgs)} imgs)"
+        split_desc = f"full dataset ({len(fit_imgs):,} imgs)"
 
     print(
         f"Training model='{args.model}' features={list(feature_names)} "
@@ -366,6 +422,24 @@ def main() -> None:
         fit_imgs, fit_y, args.model, feature_names, stage2_imgs=fit_s2
     )
     print(f"Model fitted in {time.perf_counter() - t_fit:.1f}s.")
+
+    if args.eval_root is not None:
+        ev_imgs, ev_y, ev_te, _ = _load_or_clean_dataset(
+            root=args.eval_root,
+            stage=args.stage,
+            target_size=args.target_size,
+            pipe_kwargs=pipe_kwargs,
+            need_two_stage=False,
+            cache_path=args.eval_cache,
+            workers=args.workers,
+        )
+        t_ev = time.perf_counter()
+        X_ev = np.hstack([e.transform(ev_imgs) for e in extractors])
+        pred_ev = clf.predict(X_ev)
+        dt_ev = time.perf_counter() - t_ev
+        if np.any(ev_te):
+            _print_eval_metrics(f"Eval {args.eval_root} [UNSEEN tracks]", ev_y[ev_te], pred_ev[ev_te], dt_ev)
+        _print_eval_metrics(f"Eval {args.eval_root} [ALL]", ev_y, pred_ev, dt_ev)
 
     bundle: Dict[str, Any] = {
         "target_size": int(args.target_size),
