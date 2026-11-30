@@ -11,7 +11,7 @@ Evaluation reporting helpers used by `pipeline.run_evaluation`:
 import contextlib
 import sys
 from pathlib import Path
-from typing import Iterator, Tuple
+from typing import Iterator, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -44,30 +44,47 @@ def tee_stdout_to_file(path: Path) -> Iterator[None]:
             yield
 
 
-def format_confusion_matrix(cm: np.ndarray) -> str:
+def _resolve_cm_labels(cm: np.ndarray, labels: Optional[Sequence[int]]) -> Tuple[int, ...]:
+    if labels is not None:
+        return tuple(int(c) for c in labels)
+    if cm.shape[0] == len(CLASS_LABELS):
+        return CLASS_LABELS
+    return tuple(range(int(cm.shape[0])))
+
+
+def format_confusion_matrix(
+    cm: np.ndarray, labels: Optional[Sequence[int]] = None
+) -> str:
     """Plain-text confusion matrix (rows = true class, cols = predicted class)."""
-    head = "true\\pred | " + " ".join(f"{c:>6d}" for c in CLASS_LABELS)
+    cls_labels = _resolve_cm_labels(cm, labels)
+    head = "true\\pred | " + " ".join(f"{c:>6d}" for c in cls_labels)
     lines = [head, "-" * len(head)]
-    for i, c in enumerate(CLASS_LABELS):
+    for i, c in enumerate(cls_labels):
         lines.append(f"{c:>9d} | " + " ".join(f"{int(v):>6d}" for v in cm[i]))
     return "\n".join(lines)
 
 
-def save_confusion_matrix_png(cm: np.ndarray, title: str, out_path: Path) -> None:
+def save_confusion_matrix_png(
+    cm: np.ndarray,
+    title: str,
+    out_path: Path,
+    labels: Optional[Sequence[int]] = None,
+) -> None:
     """Save a count + row-normalised confusion matrix heatmap."""
     # Imported lazily so the caller's matplotlib backend choice (Agg) is respected.
     import matplotlib.pyplot as plt
 
+    cls_labels = _resolve_cm_labels(cm, labels)
     with np.errstate(divide="ignore", invalid="ignore"):
         norm = cm / cm.sum(axis=1, keepdims=True)
     norm = np.nan_to_num(norm)
 
     fig, ax = plt.subplots(figsize=(5.2, 4.6))
     im = ax.imshow(norm, cmap="Blues", vmin=0.0, vmax=1.0)
-    ax.set_xticks(range(len(CLASS_LABELS)))
-    ax.set_yticks(range(len(CLASS_LABELS)))
-    ax.set_xticklabels(CLASS_LABELS)
-    ax.set_yticklabels(CLASS_LABELS)
+    ax.set_xticks(range(len(cls_labels)))
+    ax.set_yticks(range(len(cls_labels)))
+    ax.set_xticklabels(cls_labels)
+    ax.set_yticklabels(cls_labels)
     ax.set_xlabel("Predicted class")
     ax.set_ylabel("True class")
     ax.set_title(title, fontsize=9)

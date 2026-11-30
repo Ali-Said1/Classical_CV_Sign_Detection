@@ -422,6 +422,7 @@ def run_evaluation(
     report_path: Optional[Path] = None,
     cm_dir: Optional[Path] = None,
     cache_path: Optional[Path] = None,
+    helper_classes: Tuple[int, ...] = (0, 1),
 ) -> None:
     """
     Run `_run_evaluation_impl` while mirroring everything printed to the terminal
@@ -434,7 +435,13 @@ def run_evaluation(
 
     with tee_stdout_to_file(report_path):
         _run_evaluation_impl(
-            root, target_size, feature_names, model_name, cm_dir, cache_path=cache_path
+            root,
+            target_size,
+            feature_names,
+            model_name,
+            cm_dir,
+            cache_path=cache_path,
+            helper_classes=helper_classes,
         )
     print(f"\nTerminal output saved -> {report_path}")
 
@@ -446,10 +453,11 @@ def _run_evaluation_impl(
     model_name: str = "svm",
     cm_dir: Path = Path("confusion_matrices"),
     cache_path: Optional[Path] = None,
+    helper_classes: Tuple[int, ...] = (0, 1),
 ) -> None:
     """
     Evaluate progressive cumulative pipeline stages across the full dataset
-    using a track-split 5-class classifier (track_id % 4 == 3 test split).
+    using a track-split classifier (track_id % 4 == 3 test split).
     Prints scores plus a confusion matrix per stage and saves each as a PNG.
     """
     from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
@@ -638,13 +646,15 @@ def _run_evaluation_impl(
         )
     print(f"  {'TOTAL':14s}: {sum_ms:6.2f} ms/img")
 
+    eval_labels = tuple(int(c) for c in np.unique(y))
+    helper_note = f" helper_classes={list(helper_classes)}" if model_name == "ensemble" else ""
     print(
-        f"\n{MODELS[model_name].title} on [{' + '.join(feature_names)}] "
+        f"\n{MODELS[model_name].title} on [{' + '.join(feature_names)}]{helper_note} "
         f"(track-split) Cumulative Scores:"
     )
     print(
         f"{'Stage':18s} | {'Acc':>7s} | {'wF1':>7s} | {'MacroF1':>7s} | "
-        f"Per-Class F1 [0, 1, 2, 3, 4]"
+        f"Per-Class F1 {list(eval_labels)}"
     )
     print("-" * 82)
     cms: Dict[str, np.ndarray] = {}
@@ -663,28 +673,34 @@ def _run_evaluation_impl(
                 d = int(blk.shape[1])
                 view_slices[fn] = slice(offset, offset + d)
                 offset += d
-            clf = EnsembleHelperClassifier(view_slices=view_slices).fit(X_tr, y[tr])
+            clf = EnsembleHelperClassifier(
+                view_slices=view_slices, helper_classes=helper_classes
+            ).fit(X_tr, y[tr])
         else:
             clf = MODELS[model_name]().fit(X_tr, y[tr])
         pred = clf.predict(X_te)
         if key == stage_keys[-1]:
             final_clf, final_ext, final_pred, final_Xte = clf, extractors, pred, X_te
         acc = accuracy_score(y[te], pred)
-        wf1 = f1_score(y[te], pred, average="weighted")
-        mf1 = f1_score(y[te], pred, average="macro")
-        cf1 = [round(float(v), 4) for v in f1_score(y[te], pred, average=None)]
+        wf1 = f1_score(y[te], pred, average="weighted", zero_division=0)
+        mf1 = f1_score(y[te], pred, average="macro", zero_division=0)
+        cf1 = [
+            round(float(v), 4)
+            for v in f1_score(y[te], pred, labels=list(eval_labels), average=None, zero_division=0)
+        ]
         print(f"{key:18s} | {acc:7.4f} | {wf1:7.4f} | {mf1:7.4f} | {cf1}")
-        cms[key] = confusion_matrix(y[te], pred, labels=list(CLASS_LABELS))
+        cms[key] = confusion_matrix(y[te], pred, labels=list(eval_labels))
         save_confusion_matrix_png(
             cms[key],
             f"{MODELS[model_name].title} [{' + '.join(feature_names)}] - {key}\n"
             f"Acc={acc:.4f}  MacroF1={mf1:.4f}",
             Path(cm_dir) / f"confusion_{key}.png",
+            labels=eval_labels,
         )
 
     if model_name == "ensemble":
         print(
-            "\nSkipping 9_+TwoStage: 'ensemble' already includes the built-in Digit01 {0 vs 1} helper specialist."
+            f"\nSkipping 9_+TwoStage: 'ensemble' already includes the built-in Digit01 {list(helper_classes)} helper specialist."
         )
     else:
         # ---- second stage on top of the last stage ----
@@ -711,26 +727,30 @@ def _run_evaluation_impl(
         n_crop = sum(1 for p, c in zip(final_pred, crops_te) if p in two_stage.trigger and c is not None)
         key = "9_+TwoStage"
         acc = accuracy_score(y[te], pred2)
-        wf1 = f1_score(y[te], pred2, average="weighted")
-        mf1 = f1_score(y[te], pred2, average="macro")
-        cf1 = [round(float(v), 4) for v in f1_score(y[te], pred2, average=None)]
+        wf1 = f1_score(y[te], pred2, average="weighted", zero_division=0)
+        mf1 = f1_score(y[te], pred2, average="macro", zero_division=0)
+        cf1 = [
+            round(float(v), 4)
+            for v in f1_score(y[te], pred2, labels=list(eval_labels), average=None, zero_division=0)
+        ]
         print(f"{key:18s} | {acc:7.4f} | {wf1:7.4f} | {mf1:7.4f} | {cf1}")
         print(
             f"  second stage: train_crops={len(crops_tr)}/{n_tr_01}, triggered={n_trig}, "
             f"circle_found={n_crop}, changed={(pred2 != final_pred).sum()}"
         )
-        cms[key] = confusion_matrix(y[te], pred2, labels=list(CLASS_LABELS))
+        cms[key] = confusion_matrix(y[te], pred2, labels=list(eval_labels))
         save_confusion_matrix_png(
             cms[key],
             f"{MODELS[model_name].title} [{' + '.join(feature_names)}] - {key}\n"
             f"Acc={acc:.4f}  MacroF1={mf1:.4f}",
             Path(cm_dir) / f"confusion_{key}.png",
+            labels=eval_labels,
         )
 
     print("\nConfusion Matrices (rows = true class, cols = predicted class):")
     for key, cm in cms.items():
         print(f"\n[{key}]")
-        print(format_confusion_matrix(cm))
+        print(format_confusion_matrix(cm, labels=eval_labels))
     print(f"\nConfusion matrix PNGs saved -> {cm_dir}/")
 
 def save_showcase_grid(out_path: Path, target_size: int = 64) -> None:
@@ -829,6 +849,10 @@ def main() -> None:
         "--cache", type=Path, default=None,
         help="Optional .npz path to cache/reuse cleaned stage images across --eval runs",
     )
+    parser.add_argument(
+        "--helper-classes", nargs="+", type=int, default=[0, 1],
+        help="Class IDs handled by the Digit01 Stage-2 helper for --model ensemble (default: 0 1)",
+    )
     args = parser.parse_args()
 
     if args.save_grid is not None:
@@ -874,6 +898,7 @@ def main() -> None:
             report_path=args.report,
             cm_dir=args.cm_dir,
             cache_path=args.cache,
+            helper_classes=tuple(sorted({int(c) for c in args.helper_classes})),
         )
         return
 

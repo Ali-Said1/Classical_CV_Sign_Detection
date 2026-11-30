@@ -211,7 +211,13 @@ def _load_or_clean_dataset(
     )
 
 
-def _build_classifier(model_name: str, feature_names: Sequence[str], sample_img: np.ndarray, extractors: Sequence[Any]):
+def _build_classifier(
+    model_name: str,
+    feature_names: Sequence[str],
+    sample_img: np.ndarray,
+    extractors: Sequence[Any],
+    helper_classes: Tuple[int, ...] = (0, 1),
+):
     if model_name != "ensemble":
         return MODELS[model_name]()
     view_slices = {}
@@ -220,7 +226,7 @@ def _build_classifier(model_name: str, feature_names: Sequence[str], sample_img:
         d = int(ext.transform([sample_img]).shape[1])
         view_slices[fn] = slice(offset, offset + d)
         offset += d
-    return EnsembleHelperClassifier(view_slices=view_slices)
+    return EnsembleHelperClassifier(view_slices=view_slices, helper_classes=helper_classes)
 
 
 def _fit_bundle_components(
@@ -229,11 +235,14 @@ def _fit_bundle_components(
     model_name: str,
     feature_names: Sequence[str],
     stage2_imgs: Optional[Sequence[Optional[np.ndarray]]] = None,
+    helper_classes: Tuple[int, ...] = (0, 1),
 ) -> Tuple[List[Any], Any, Optional[TwoStageClassifier], Optional[List[Any]]]:
     """Fit feature extractors, classifier, and optional Hough Stage-2 specialist."""
     extractors = [FEATURES[n]() for n in feature_names]
     X = np.hstack([e.fit_transform(imgs) for e in extractors])
-    clf = _build_classifier(model_name, feature_names, imgs[0], extractors).fit(X, y)
+    clf = _build_classifier(
+        model_name, feature_names, imgs[0], extractors, helper_classes=helper_classes
+    ).fit(X, y)
 
     if stage2_imgs is None:
         return extractors, clf, None, None
@@ -249,7 +258,9 @@ def _fit_bundle_components(
     if crops and len(np.unique(y_s2)) >= 2:
         s2_extractors = [FEATURES[n]() for n in feature_names]
         X_s2 = np.hstack([e.fit_transform(crops) for e in s2_extractors])
-        specialist = _build_classifier(model_name, feature_names, crops[0], s2_extractors).fit(X_s2, y_s2)
+        specialist = _build_classifier(
+            model_name, feature_names, crops[0], s2_extractors, helper_classes=helper_classes
+        ).fit(X_s2, y_s2)
         two_stage = TwoStageClassifier(clf, specialist=specialist)
         return extractors, clf, two_stage, s2_extractors
 
@@ -353,6 +364,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--two-stage", action="store_true",
         help="Also train and store a binary {0, 1} Hough-crop Stage-2 specialist",
     )
+    parser.add_argument(
+        "--helper-classes", nargs="+", type=int, default=[0, 1],
+        help=(
+            "Class IDs handled by the Digit01 Stage-2 helper in --model ensemble "
+            "(default: 0 1; e.g. pass `--helper-classes 0 1 5` when adding another 2-digit speed sign)"
+        ),
+    )
     return parser
 
 
@@ -375,6 +393,10 @@ def main() -> None:
             f"--model ensemble requires features {list(DEFAULT_ENSEMBLE_FEATURES)}, got {list(feature_names)}"
         )
 
+    helper_classes = tuple(sorted({int(c) for c in args.helper_classes}))
+    if args.model == "ensemble" and len(helper_classes) < 2:
+        raise ValueError(f"--helper-classes needs at least 2 distinct class IDs, got {list(helper_classes)}")
+
     imgs, y, is_test, stage2_imgs = _load_or_clean_dataset(
         root=args.root,
         stage=args.stage,
@@ -391,6 +413,7 @@ def main() -> None:
         exts_s, clf_s, ts_s, s2_exts_s = _fit_bundle_components(
             [imgs[i] for i in tr_idx], y[tr_idx], args.model, feature_names,
             stage2_imgs=([stage2_imgs[i] for i in tr_idx] if stage2_imgs is not None else None),
+            helper_classes=helper_classes,
         )
         X_te = np.hstack([e.transform([imgs[i] for i in te_idx]) for e in exts_s])
         pred = clf_s.predict(X_te)
@@ -412,14 +435,15 @@ def main() -> None:
         fit_s2 = stage2_imgs
         split_desc = f"full dataset ({len(fit_imgs):,} imgs)"
 
+    helper_note = f" helper_classes={list(helper_classes)}" if args.model == "ensemble" else ""
     print(
-        f"Training model='{args.model}' features={list(feature_names)} "
+        f"Training model='{args.model}' features={list(feature_names)}{helper_note} "
         f"stage='{stage_key}' on {split_desc}...",
         flush=True,
     )
     t_fit = time.perf_counter()
     extractors, clf, two_stage, s2_extractors = _fit_bundle_components(
-        fit_imgs, fit_y, args.model, feature_names, stage2_imgs=fit_s2
+        fit_imgs, fit_y, args.model, feature_names, stage2_imgs=fit_s2, helper_classes=helper_classes
     )
     print(f"Model fitted in {time.perf_counter() - t_fit:.1f}s.")
 
@@ -452,6 +476,7 @@ def main() -> None:
         "classifier": clf,
         "two_stage": two_stage,
         "s2_extractors": s2_extractors,
+        "helper_classes": list(helper_classes),
         "inner_ratio": 0.75,
         "python_version": platform.python_version(),
         "sklearn_version": sklearn.__version__,

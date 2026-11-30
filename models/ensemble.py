@@ -34,8 +34,8 @@ def _block_l2_digit01(X_dig, weights=(1.0, 1.0, 0.75, 0.50)):
 class EnsembleHelperClassifier(Classifier):
     """
     Two-level 100% classical ML classifier:
-      - Stage 1 (5-class): 0.50 * HGB(hog + sift) + 0.50 * LogReg(l2(hog) + l2(hog_center))
-      - Stage 2 ({0 vs 1} helper on predicted 0/1 rows):
+      - Stage 1 (multi-class): 0.50 * HGB(hog + sift) + 0.50 * LogReg(l2(hog) + l2(hog_center))
+      - Stage 2 (Digit01 helper on predicted `helper_classes` rows, default (0, 1)):
             0.65 * HGB(digit01) + 0.35 * LogReg(block_l2(digit01))
     """
 
@@ -50,6 +50,7 @@ class EnsembleHelperClassifier(Classifier):
         max_bins=128,
         seed=SEED,
         view_slices=None,
+        helper_classes=(0, 1),
     ):
         self.s1_hgb_weight = float(s1_hgb_weight)
         self.helper_hgb_weight = float(helper_hgb_weight)
@@ -57,6 +58,7 @@ class EnsembleHelperClassifier(Classifier):
         self.max_bins = int(max_bins)
         self.seed = int(seed)
         self.view_slices = dict(view_slices) if view_slices is not None else _default_slices()
+        self.helper_classes = tuple(sorted({int(c) for c in helper_classes}))
 
     def build(self):
         return HistGradientBoostingClassifier(
@@ -81,6 +83,7 @@ class EnsembleHelperClassifier(Classifier):
     def fit(self, X, y):
         X = np.asarray(X, dtype=np.float32)
         y = np.asarray(y, dtype=np.int32)
+        self.classes_ = np.unique(y)
 
         # Stage 1: HGB on [hog, sift] + LogReg on block-L2 [hog, hog_center]
         self.s1_hgb = self.build().fit(self._s1_hgb_features(X), y)
@@ -88,11 +91,14 @@ class EnsembleHelperClassifier(Classifier):
             C=10.0, max_iter=1000, class_weight="balanced", random_state=self.seed
         ).fit(self._s1_lr_features(X), y)
 
-        # Stage 2: Dedicated {0 vs 1} Helper Specialist trained on class {0, 1} rows only
-        m01 = np.isin(y, (0, 1))
-        if np.any(m01) and len(np.unique(y[m01])) == 2:
-            X_dig = X[m01, self.view_slices["digit01"]]
-            y_01 = y[m01]
+        # Stage 2: Dedicated Digit01 helper trained on `helper_classes` (default {0, 1})
+        helper_cls = tuple(sorted({int(c) for c in getattr(self, "helper_classes", (0, 1))}))
+        m_help = np.isin(y, helper_cls)
+        present = tuple(int(c) for c in np.unique(y[m_help])) if np.any(m_help) else ()
+        if len(present) >= 2:
+            X_dig = X[m_help, self.view_slices["digit01"]]
+            y_help = y[m_help]
+            self._fitted_helper_classes = present
             self.helper_hgb = HistGradientBoostingClassifier(
                 max_iter=250,
                 learning_rate=0.07,
@@ -101,11 +107,12 @@ class EnsembleHelperClassifier(Classifier):
                 early_stopping=False,
                 class_weight="balanced",
                 random_state=self.seed,
-            ).fit(X_dig, y_01)
+            ).fit(X_dig, y_help)
             self.helper_lr = LogisticRegression(
                 C=10.0, max_iter=1000, class_weight="balanced", random_state=self.seed
-            ).fit(_block_l2_digit01(X_dig), y_01)
+            ).fit(_block_l2_digit01(X_dig), y_help)
         else:
+            self._fitted_helper_classes = ()
             self.helper_hgb = None
             self.helper_lr = None
         return self
@@ -120,26 +127,42 @@ class EnsembleHelperClassifier(Classifier):
         if self.helper_hgb is None or self.helper_lr is None or self.helper_blend_weight <= 0.0:
             return p_s1
 
+        s1_classes = np.asarray(self.s1_hgb.classes_, dtype=np.int32)
+        s1_col = {int(c): idx for idx, c in enumerate(s1_classes)}
+        help_col = {int(c): idx for idx, c in enumerate(self.helper_hgb.classes_)}
+        helper_cls = tuple(
+            int(c)
+            for c in getattr(self, "_fitted_helper_classes", getattr(self, "helper_classes", (0, 1)))
+        )
+        active_cls = [c for c in helper_cls if c in s1_col and c in help_col]
+        if len(active_cls) < 2:
+            return p_s1
+
+        s1_idx = [s1_col[c] for c in active_cls]
+        help_idx = [help_col[c] for c in active_cls]
+        lr_col = {int(c): idx for idx, c in enumerate(self.helper_lr.classes_)}
+        lr_idx = [lr_col[c] for c in active_cls]
+
         out = p_s1.copy()
-        pred = p_s1.argmax(axis=1)
-        trig = np.isin(pred, (0, 1))
+        pred_labels = s1_classes[p_s1.argmax(axis=1)]
+        trig = np.isin(pred_labels, active_cls)
         if not np.any(trig):
             return out
 
         X_dig_t = X[trig, self.view_slices["digit01"]]
         wh = self.helper_hgb_weight
-        p_help = wh * self.helper_hgb.predict_proba(X_dig_t) + (
+        p_help = wh * self.helper_hgb.predict_proba(X_dig_t)[:, help_idx] + (
             1.0 - wh
-        ) * self.helper_lr.predict_proba(_block_l2_digit01(X_dig_t))
+        ) * self.helper_lr.predict_proba(_block_l2_digit01(X_dig_t))[:, lr_idx]
 
-        s1_01 = out[trig][:, [0, 1]]
-        mass_01 = s1_01.sum(axis=1, keepdims=True)
-        p01_s1 = s1_01 / np.maximum(mass_01, 1e-12)
+        s1_sub = out[np.ix_(trig, s1_idx)]
+        mass = s1_sub.sum(axis=1, keepdims=True)
+        p_sub_s1 = s1_sub / np.maximum(mass, 1e-12)
         wb = self.helper_blend_weight
-        mix_01 = (1.0 - wb) * p01_s1 + wb * p_help
-        out[trig, 0] = mass_01[:, 0] * mix_01[:, 0]
-        out[trig, 1] = mass_01[:, 0] * mix_01[:, 1]
+        mix = (1.0 - wb) * p_sub_s1 + wb * p_help
+        out[np.ix_(trig, s1_idx)] = mass * mix
         return out
 
     def predict(self, X):
-        return self.predict_proba(X).argmax(axis=1)
+        classes = np.asarray(self.s1_hgb.classes_, dtype=np.int32)
+        return classes[self.predict_proba(X).argmax(axis=1)]
