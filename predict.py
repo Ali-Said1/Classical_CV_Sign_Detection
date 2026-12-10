@@ -124,6 +124,7 @@ def predict_images(bundle: Dict[str, Any], raw_imgs: List[np.ndarray]) -> List[i
 
     two_stage = bundle.get("two_stage")
     s2_extractors = bundle.get("s2_extractors")
+    dv_weights = bundle.get("dual_view_weights")
 
     if two_stage is not None and s2_extractors is not None:
         from modules.pipeline import SecondStageRefiner, make_crop_features
@@ -141,11 +142,55 @@ def predict_images(bundle: Dict[str, Any], raw_imgs: List[np.ndarray]) -> List[i
             X,
             make_crop_features(lambda i: refiner.crop(pre_imgs[i]), s2_extractors),
         )
-    else:
-        cleaned = [_to_size(pipe.treat(im), target_size) for im in raw_imgs]
-        X = np.hstack([ext.transform(cleaned) for ext in extractors])
-        preds = clf.predict(X)
+        return [int(str(p).strip()) for p in preds]
 
+    if dv_weights and hasattr(clf, "predict_proba"):
+        w_glare = float(dv_weights.get("glare", 0.0))
+        w_rain = float(dv_weights.get("rain", 0.0))
+        cleaned = []
+        weights = np.zeros(len(raw_imgs), dtype=np.float64)
+        for i, im in enumerate(raw_imgs):
+            out_im, trace = pipe.treat(im, return_trace=True)
+            cleaned.append(_to_size(out_im, target_size))
+            if trace["glare"]["triggered"]:
+                weights[i] = max(weights[i], w_glare)
+            if trace["rain"]["triggered"]:
+                weights[i] = max(weights[i], w_rain)
+
+        X = np.hstack([ext.transform(cleaned) for ext in extractors])
+        probs = clf.predict_proba(X)
+
+        trig_idx = np.flatnonzero(weights > 0.0)
+        if len(trig_idx) > 0:
+            pipe_48 = SignCleaningPipeline(
+                target_size=target_size,
+                enable_glare=False,
+                enable_occlusion=False,
+                enable_rain=False,
+                enable_white_balance=pipe.enable_white_balance,
+                enable_gamma=pipe.enable_gamma,
+                enable_contrast=pipe.enable_contrast,
+                enable_sharpen=pipe.enable_sharpen,
+                enable_resize=pipe.enable_resize,
+            )
+            r48_imgs = [_to_size(pipe_48.treat(raw_imgs[i]), target_size) for i in trig_idx]
+            X_r48 = np.hstack([ext.transform(r48_imgs) for ext in extractors])
+            p_r48 = clf.predict_proba(X_r48)
+
+            w = weights[trig_idx][:, None]
+            lp = (1.0 - w) * np.log(np.clip(probs[trig_idx], 1e-12, 1.0)) + w * np.log(
+                np.clip(p_r48, 1e-12, 1.0)
+            )
+            lp -= lp.max(axis=1, keepdims=True)
+            pm = np.exp(lp)
+            probs[trig_idx] = pm / pm.sum(axis=1, keepdims=True)
+
+        classes = np.asarray(clf.s1_hgb.classes_ if hasattr(clf, "s1_hgb") else clf.classes_, dtype=np.int32)
+        return [int(classes[idx]) for idx in probs.argmax(axis=1)]
+
+    cleaned = [_to_size(pipe.treat(im), target_size) for im in raw_imgs]
+    X = np.hstack([ext.transform(cleaned) for ext in extractors])
+    preds = clf.predict(X)
     return [int(str(p).strip()) for p in preds]
 
 
