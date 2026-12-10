@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+import gc
 import gzip
 from pathlib import Path
 import platform
@@ -92,8 +93,9 @@ def _clean_path_worker(p_str: str) -> Optional[Tuple[int, bool, np.ndarray, Opti
     if bgr is None:
         return None
     cls = int(p.parent.name)
-    tr_id = int(p.stem.split("_")[1])
-    is_te = (tr_id % 4) == 3
+    parts = p.stem.split("_")
+    tr_id = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else -1
+    is_te = (tr_id >= 0) and ((tr_id % 4) == 3)
 
     if _W_REF is not None and (is_te or cls in _W_REF.TRIGGER_CLASSES):
         pre = _W_PIPE.treat(bgr, skip_resize=True)
@@ -184,8 +186,9 @@ def _load_or_clean_dataset(
             if bgr is None:
                 continue
             cls = int(p.parent.name)
-            tr_id = int(p.stem.split("_")[1])
-            is_te = (tr_id % 4) == 3
+            parts = p.stem.split("_")
+            tr_id = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else -1
+            is_te = (tr_id >= 0) and ((tr_id % 4) == 3)
 
             if refiner is not None and (is_te or cls in refiner.TRIGGER_CLASSES):
                 pre = pipe.treat(bgr, skip_resize=True)
@@ -229,6 +232,29 @@ def _build_classifier(
     return EnsembleHelperClassifier(view_slices=view_slices, helper_classes=helper_classes)
 
 
+def _extract_feature_matrix(
+    extractors: Sequence[Any], imgs: Sequence[np.ndarray], fit: bool = False, chunk_size: int = 2048
+) -> np.ndarray:
+    """Fit (if requested) and transform `imgs` in chunks to keep peak RAM low."""
+    n = len(imgs)
+    if n == 0:
+        return np.empty((0, 0), dtype=np.float32)
+    sample_dims = []
+    for ext in extractors:
+        if fit:
+            ext.fit(imgs)
+        sample_dims.append(int(ext.transform([imgs[0]]).shape[1]))
+    total_dim = sum(sample_dims)
+    X = np.empty((n, total_dim), dtype=np.float32)
+    for start in range(0, n, chunk_size):
+        batch = imgs[start : start + chunk_size]
+        col = 0
+        for ext, dim in zip(extractors, sample_dims):
+            X[start : start + len(batch), col : col + dim] = ext.transform(batch)
+            col += dim
+    return X
+
+
 def _fit_bundle_components(
     imgs: Sequence[np.ndarray],
     y: np.ndarray,
@@ -236,13 +262,20 @@ def _fit_bundle_components(
     feature_names: Sequence[str],
     stage2_imgs: Optional[Sequence[Optional[np.ndarray]]] = None,
     helper_classes: Tuple[int, ...] = (0, 1),
+    release_imgs_ref: Optional[List[Any]] = None,
 ) -> Tuple[List[Any], Any, Optional[TwoStageClassifier], Optional[List[Any]]]:
     """Fit feature extractors, classifier, and optional Hough Stage-2 specialist."""
     extractors = [FEATURES[n]() for n in feature_names]
-    X = np.hstack([e.fit_transform(imgs) for e in extractors])
+    X = _extract_feature_matrix(extractors, imgs, fit=True)
+    sample_img = imgs[0]
+    if release_imgs_ref is not None:
+        release_imgs_ref.clear()
+        gc.collect()
     clf = _build_classifier(
-        model_name, feature_names, imgs[0], extractors, helper_classes=helper_classes
+        model_name, feature_names, sample_img, extractors, helper_classes=helper_classes
     ).fit(X, y)
+    del X
+    gc.collect()
 
     if stage2_imgs is None:
         return extractors, clf, None, None
@@ -371,6 +404,18 @@ def build_parser() -> argparse.ArgumentParser:
             "(default: 0 1; e.g. pass `--helper-classes 0 1 5` when adding another 2-digit speed sign)"
         ),
     )
+    parser.add_argument(
+        "--dual-view-glare", type=float, default=0.40,
+        help="Dual-view pre-inpaint fusion weight when glare triggers (default: 0.40; 0 disables)",
+    )
+    parser.add_argument(
+        "--dual-view-rain", type=float, default=0.35,
+        help="Dual-view pre-inpaint fusion weight when rain triggers (default: 0.35; 0 disables)",
+    )
+    parser.add_argument(
+        "--no-dual-view", action="store_true",
+        help="Disable selective dual-view pre-inpaint fusion in the saved bundle",
+    )
     return parser
 
 
@@ -430,10 +475,12 @@ def main() -> None:
         fit_s2 = [stage2_imgs[i] for i in fit_idx] if stage2_imgs is not None else None
         split_desc = f"non-test tracks ({len(fit_imgs):,}/{len(imgs):,} imgs)"
     else:
-        fit_imgs = imgs
+        fit_imgs = list(imgs)
         fit_y = y
         fit_s2 = stage2_imgs
         split_desc = f"full dataset ({len(fit_imgs):,} imgs)"
+    del imgs
+    gc.collect()
 
     helper_note = f" helper_classes={list(helper_classes)}" if args.model == "ensemble" else ""
     print(
@@ -443,23 +490,53 @@ def main() -> None:
     )
     t_fit = time.perf_counter()
     extractors, clf, two_stage, s2_extractors = _fit_bundle_components(
-        fit_imgs, fit_y, args.model, feature_names, stage2_imgs=fit_s2, helper_classes=helper_classes
+        fit_imgs,
+        fit_y,
+        args.model,
+        feature_names,
+        stage2_imgs=fit_s2,
+        helper_classes=helper_classes,
+        release_imgs_ref=fit_imgs if fit_s2 is None else None,
     )
     print(f"Model fitted in {time.perf_counter() - t_fit:.1f}s.")
 
+    dual_view_weights = None
+    if (
+        args.model == "ensemble"
+        and args.stage == 8
+        and not args.no_dual_view
+        and (args.dual_view_glare > 0.0 or args.dual_view_rain > 0.0)
+    ):
+        dual_view_weights = {
+            "glare": float(args.dual_view_glare),
+            "rain": float(args.dual_view_rain),
+        }
+
     if args.eval_root is not None:
-        ev_imgs, ev_y, ev_te, _ = _load_or_clean_dataset(
-            root=args.eval_root,
-            stage=args.stage,
-            target_size=args.target_size,
-            pipe_kwargs=pipe_kwargs,
-            need_two_stage=False,
-            cache_path=args.eval_cache,
-            workers=args.workers,
-        )
+        from predict import predict_images, read_bgr_image
+
+        ev_paths = sorted(p for p in args.eval_root.glob("*/*.png") if not p.name.startswith("._"))
+        ev_raw = [read_bgr_image(p) for p in ev_paths]
+        ev_y_list = [int(p.parent.name) for p in ev_paths]
+        ev_te_list = []
+        for p in ev_paths:
+            parts = p.stem.split("_")
+            tr_id = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else -1
+            ev_te_list.append((tr_id >= 0) and ((tr_id % 4) == 3))
+        ev_y = np.array(ev_y_list, dtype=np.int32)
+        ev_te = np.array(ev_te_list, dtype=bool)
+        eval_bundle = {
+            "target_size": int(args.target_size),
+            "pipeline_kwargs": pipe_kwargs,
+            "extractors": extractors,
+            "classifier": clf,
+            "two_stage": two_stage,
+            "s2_extractors": s2_extractors,
+            "dual_view_weights": dual_view_weights,
+            "inner_ratio": 0.75,
+        }
         t_ev = time.perf_counter()
-        X_ev = np.hstack([e.transform(ev_imgs) for e in extractors])
-        pred_ev = clf.predict(X_ev)
+        pred_ev = np.array(predict_images(eval_bundle, ev_raw), dtype=np.int32)
         dt_ev = time.perf_counter() - t_ev
         if np.any(ev_te):
             _print_eval_metrics(f"Eval {args.eval_root} [UNSEEN tracks]", ev_y[ev_te], pred_ev[ev_te], dt_ev)
@@ -477,6 +554,7 @@ def main() -> None:
         "two_stage": two_stage,
         "s2_extractors": s2_extractors,
         "helper_classes": list(helper_classes),
+        "dual_view_weights": dual_view_weights,
         "inner_ratio": 0.75,
         "python_version": platform.python_version(),
         "sklearn_version": sklearn.__version__,

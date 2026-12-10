@@ -68,6 +68,10 @@ from features.advanced_sift import AdvancedSIFTExtractor
 from features.surf import SURFExtractor
 from features.rift import RIFTExtractor
 from features.digit01 import Digit01Extractor
+from features.color_spatial import ColorSpatialExtractor
+from features.center_robust import CenterRobustExtractor
+from features.rootsift import RootSIFTExtractor
+from features.digit01_w2 import Digit01Wave2Extractor
 from models.svm import SVMClassifier
 from models.hgb import HGBClassifier
 from models.rf import RFClassifier
@@ -83,6 +87,10 @@ FEATURES = {
     "surf": SURFExtractor,
     "rift": RIFTExtractor,
     "digit01": Digit01Extractor,
+    "color_spatial": ColorSpatialExtractor,
+    "center_robust": CenterRobustExtractor,
+    "rootsift128": RootSIFTExtractor,
+    "digit01_w2": Digit01Wave2Extractor,
 }
 MODELS = {
     "svm": SVMClassifier,
@@ -237,11 +245,13 @@ class SignCleaningPipeline:
                 titles.append(f"{label} ({'ON' if triggered else 'skip'})")
 
         # 1. Glare
+        glare_triggered = False
         if not self.enable_glare:
             _record_disabled("glare", "1. Glare")
         else:
             t0 = time.perf_counter()
             trig, info = self.glare_remover.detect_glare(cur)
+            glare_triggered = bool(trig)
             if trig:
                 cur = self.glare_remover.remove_glare(
                     cur, check_first=True, detection_info=info
@@ -250,13 +260,18 @@ class SignCleaningPipeline:
                 "glare", "1. Glare", trig, info, (time.perf_counter() - t0) * 1000.0
             )
 
-        # 2. Occlusion & Soft Shadow
+        # 2. Occlusion & Soft Shadow (raw-gated when glare triggered to block peeling-seam false triggers)
         occ_triggered = False
         if not self.enable_occlusion:
             _record_disabled("occlusion", "2. Occlusion")
         else:
             t0 = time.perf_counter()
             trig, info = self.occlusion_remover.detect_occlusion(cur)
+            if trig and glare_triggered:
+                raw_has_occ, _ = self.occlusion_remover.detect_occlusion(bgr)
+                if not raw_has_occ:
+                    trig = False
+                    info["cue"] = "skip_post_glare_seam"
             occ_triggered = bool(trig)
             if trig:
                 cur = self.occlusion_remover.remove_occlusion(
@@ -270,17 +285,19 @@ class SignCleaningPipeline:
                 (time.perf_counter() - t0) * 1000.0,
             )
 
-        # 3. Rain (cross-check against raw input when occlusion ran to block seam false triggers)
+        # 3. Rain (cross-check against raw input when glare or occlusion ran to block seam false triggers)
         if not self.enable_rain:
             _record_disabled("rain", "3. Rain")
         else:
             t0 = time.perf_counter()
             trig, info = self.rain_remover.detect_rain(cur)
-            if trig and occ_triggered:
+            if trig and (occ_triggered or glare_triggered):
                 raw_has_rain, _ = self.rain_remover.detect_rain(bgr)
                 if not raw_has_rain:
                     trig = False
-                    info["cue"] = "skip_post_occ_seam"
+                    info["cue"] = (
+                        "skip_post_occ_seam" if occ_triggered else "skip_post_glare_seam"
+                    )
                     info["has_rain"] = False
             if trig:
                 cur = self.rain_remover.remove_rain(
@@ -538,8 +555,8 @@ def _run_evaluation_impl(
 
             # 1. Glare
             t0 = time.perf_counter()
-            trig, info = pipe.glare_remover.detect_glare(cur)
-            if trig:
+            g_trig, info = pipe.glare_remover.detect_glare(cur)
+            if g_trig:
                 cur = pipe.glare_remover.remove_glare(
                     cur, check_first=True, detection_info=info
                 )
@@ -547,9 +564,11 @@ def _run_evaluation_impl(
             time_ms["glare"] += (time.perf_counter() - t0) * 1000.0
             imgs["1_+Glare"].append(_fixed(cur, target_size))
 
-            # 2. Occlusion
+            # 2. Occlusion (raw-gated when glare triggered)
             t0 = time.perf_counter()
             occ_trig, info = pipe.occlusion_remover.detect_occlusion(cur)
+            if occ_trig and g_trig:
+                occ_trig = pipe.occlusion_remover.detect_occlusion(bgr)[0]
             if occ_trig:
                 cur = pipe.occlusion_remover.remove_occlusion(
                     cur, check_first=True, detection_info=info
@@ -558,10 +577,10 @@ def _run_evaluation_impl(
             time_ms["occlusion"] += (time.perf_counter() - t0) * 1000.0
             imgs["2_+Occlusion"].append(_fixed(cur, target_size))
 
-            # 3. Rain (raw-gated when occlusion triggered)
+            # 3. Rain (raw-gated when occlusion or glare triggered)
             t0 = time.perf_counter()
             r_trig, info = pipe.rain_remover.detect_rain(cur)
-            if r_trig and occ_trig:
+            if r_trig and (occ_trig or g_trig):
                 r_trig = pipe.rain_remover.detect_rain(bgr)[0]
             if r_trig:
                 cur = pipe.rain_remover.remove_rain(

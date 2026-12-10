@@ -89,7 +89,7 @@ class IterativeGammaGlareRemover:
     def __init__(
         self,
         # Core Iterative Gamma (Phase 2)
-        gamma: float = 2.2,
+        gamma: float = 1.6,
         max_iters: int = 5,
         p92_anchor: float = 240.0,
         stop_p10: float = 85.0,
@@ -163,6 +163,8 @@ class IterativeGammaGlareRemover:
         enable_post_dark_boost: bool = False,
         post_dark_med_thr: float = 68.0,
         post_dark_target_L: float = 110.0,
+        enable_despike: bool = False,
+        enable_phase3_post: bool = False,
     ) -> None:
         # Phase 2 Core Iterative Gamma
         self.gamma = float(gamma)
@@ -246,6 +248,8 @@ class IterativeGammaGlareRemover:
         self.enable_post_dark_boost = bool(enable_post_dark_boost)
         self.post_dark_med_thr = float(post_dark_med_thr)
         self.post_dark_target_L = float(post_dark_target_L)
+        self.enable_despike = bool(enable_despike)
+        self.enable_phase3_post = bool(enable_phase3_post)
 
     # ------------------------------------------------------------------ #
     # Internal Float32 Color-Space & Mathematical Primitives
@@ -1669,35 +1673,40 @@ class IterativeGammaGlareRemover:
 
         img = bgr.astype(np.float32)
 
-        # Phase 0: Compact bright-outlier despiking (protects edges and plateau corners)
-        img = self._despike_compact_f32(
-            img, self.despike_diff_min, self.despike_pct_min, self.despike_max_area
-        )
-        if stages is not None and titles is not None:
-            stages.append(np.clip(img, 0, 255).astype(np.uint8)[:, :, ::-1])
-            titles.append("5x5 Despiked")
+        # Phase 0 (optional, disabled by default): 5x5 despiking smears thin white strokes on small crops
+        if self.enable_despike:
+            img = self._despike_compact_f32(
+                img, self.despike_diff_min, self.despike_pct_min, self.despike_max_area
+            )
+            if stages is not None and titles is not None:
+                stages.append(np.clip(img, 0, 255).astype(np.uint8)[:, :, ::-1])
+                titles.append("5x5 Despiked")
 
-        # Phase 1: Joint float32 disc peeling (+ post-peel compact despiking) & irregular-lobe fallback
+        # Phase 1: Joint float32 disc peeling (+ optional post-peel despiking) & irregular-lobe fallback
         init_centers = [(int(c[0]), int(c[1])) for c in info.get("centers", [])]
         img, n_discs = self._level_radial_discs_f32(
             img, init_centers, stages=stages, titles=titles
         )
-        img = self._despike_compact_f32(
-            img,
-            self.post_despike_diff_min,
-            self.post_despike_pct_min,
-            self.post_despike_max_area,
-        )
-        if stages is not None and titles is not None and n_discs > 0:
-            stages.append(np.clip(img, 0, 255).astype(np.uint8)[:, :, ::-1])
-            titles.append("Post-Peel Despiked")
+        if self.enable_despike:
+            img = self._despike_compact_f32(
+                img,
+                self.post_despike_diff_min,
+                self.post_despike_pct_min,
+                self.post_despike_max_area,
+            )
+            if stages is not None and titles is not None and n_discs > 0:
+                stages.append(np.clip(img, 0, 255).astype(np.uint8)[:, :, ::-1])
+                titles.append("Post-Peel Despiked")
         if n_discs == 0:
             img = self._level_achromatic_lobes_f32(img, stages=stages, titles=titles)
 
-        # Measure post-Phase-1 chroma & extract linear unblended LAB (a, b) before non-linear gamma
+        # Extract linear unblended LAB (a, b) before non-linear gamma
         I, a1, b1 = self._to_lab_f32(img)
-        s_p90_p1 = float(np.percentile(self._to_hsv_s_f32(img), 90))
-        a_sm, b_sm = self._prepare_chroma_f32(a1, b1, s_p90_p1)
+        if self.enable_phase3_post:
+            s_p90_p1 = float(np.percentile(self._to_hsv_s_f32(img), 90))
+            a_sm, b_sm = self._prepare_chroma_f32(a1, b1, s_p90_p1)
+        else:
+            a_sm, b_sm = a1, b1
 
         # Phase 2: Hue-preserving float32 Iterative Gamma (+B -> γ) on LAB luminance L
         for it in range(self.max_iters):
@@ -1725,30 +1734,36 @@ class IterativeGammaGlareRemover:
                     else f"Iter {it + 1}: γ={self.gamma}"
                 )
 
-        # Phase 3: Float32 bilateral on L + optional dark recovery + Capped Global CLHE + LAB chroma
-        I_sm = cv2.bilateralFilter(
-            I.astype(np.float32),
-            d=self.bilateral_d,
-            sigmaColor=self.bilateral_sigma_color,
-            sigmaSpace=self.bilateral_sigma_space,
-        )
-        if self.enable_post_dark_boost:
-            I_sm = self._apply_dark_gamma_boost_f32(I_sm)
-        L_clhe = (
-            cv2.createCLAHE(
-                clipLimit=self.clahe_clip_limit, tileGridSize=self.clahe_tile_grid
+        # Phase 3: Optional finishing (disabled by default; downstream ContrastEnhancer/Unsharp handle this)
+        if self.enable_phase3_post:
+            I_sm = cv2.bilateralFilter(
+                I.astype(np.float32),
+                d=self.bilateral_d,
+                sigmaColor=self.bilateral_sigma_color,
+                sigmaSpace=self.bilateral_sigma_space,
             )
-            .apply(np.clip(I_sm, 0.0, 255.0).astype(np.uint8))
-            .astype(np.float32)
-        )
-        delta = np.clip(
-            L_clhe - I_sm,
-            np.float32(-self.clahe_max_delta),
-            np.float32(self.clahe_max_delta),
-        )
-        L_final = np.clip(
-            I_sm + np.float32(self.clahe_blend) * delta, 0.0, 255.0
-        ).astype(np.float32)
+            if self.enable_post_dark_boost:
+                I_sm = self._apply_dark_gamma_boost_f32(I_sm)
+            L_clhe = (
+                cv2.createCLAHE(
+                    clipLimit=self.clahe_clip_limit, tileGridSize=self.clahe_tile_grid
+                )
+                .apply(np.clip(I_sm, 0.0, 255.0).astype(np.uint8))
+                .astype(np.float32)
+            )
+            delta = np.clip(
+                L_clhe - I_sm,
+                np.float32(-self.clahe_max_delta),
+                np.float32(self.clahe_max_delta),
+            )
+            L_final = np.clip(
+                I_sm + np.float32(self.clahe_blend) * delta, 0.0, 255.0
+            ).astype(np.float32)
+        else:
+            I_sm = np.clip(I, 0.0, 255.0).astype(np.float32)
+            if self.enable_post_dark_boost:
+                I_sm = self._apply_dark_gamma_boost_f32(I_sm)
+            L_final = I_sm
         out_lab = np.stack(
             [L_final / np.float32(2.55), a_sm, b_sm], axis=2
         ).astype(np.float32)
