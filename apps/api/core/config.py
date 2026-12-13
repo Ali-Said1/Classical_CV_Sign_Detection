@@ -12,6 +12,11 @@ ENV_PATH = REPO_ROOT / ".env"
 if ENV_PATH.is_file():
     load_dotenv(dotenv_path=ENV_PATH, override=False)
 
+API_KEY = (os.getenv("API_KEY") or "").strip()
+
+if not API_KEY:
+    raise RuntimeError("API_KEY is not configured")
+
 
 def get_api_key() -> str:
     return os.environ.get("API_KEY", "").strip()

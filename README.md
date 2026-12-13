@@ -4,6 +4,8 @@
 
 **An 8-stage, physics-ordered image-restoration pipeline and an 8,132-dimensional two-level ensemble that classifies 7 traffic signs under glare, occlusion, rain, blur and low light. Zero neural networks, CPU-only, deterministic.**
 
+[![Live Web App](https://img.shields.io/badge/Live%20Web%20App-Vercel-000000?logo=vercel&logoColor=white)](https://gtsrd-project.vercel.app/)
+[![Live Dashboard](https://img.shields.io/badge/Live%20Dashboard-Streamlit-FF4B4B?logo=streamlit&logoColor=white)](https://classical-cv-tsr.streamlit.app)
 [![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![OpenCV](https://img.shields.io/badge/OpenCV-4.14-5C3EE8?logo=opencv&logoColor=white)](https://opencv.org/)
 [![scikit-learn](https://img.shields.io/badge/scikit--learn-1.9-F7931E?logo=scikitlearn&logoColor=white)](https://scikit-learn.org/)
@@ -12,7 +14,7 @@
 ![No neural networks](https://img.shields.io/badge/neural%20networks-none-success)
 ![CPU only](https://img.shields.io/badge/runtime-CPU%20only-blue)
 
-[Results](#results) · [Pipeline](#the-restoration-pipeline) · [Model](#the-classification-model) · [Install](#installation) · [Usage](#usage-training-and-extending-to-new-classes) · [Team](#team)
+[Live Web App](https://gtsrd-project.vercel.app/) · [Streamlit Dashboard](https://classical-cv-tsr.streamlit.app) · [Results](#results) · [Pipeline](#the-restoration-pipeline) · [Model](#the-classification-model) · [Install](#installation) · [Usage](#usage-training-and-extending-to-new-classes) · [Team](#team)
 
 </div>
 
