@@ -1,0 +1,188 @@
+name: Train & Release Classical CV Model
+
+on:
+  workflow_dispatch:
+    inputs:
+      gdrive_url:
+        description: "Google Drive share link or file ID to a .zip of the training set (Anyone with the link)"
+        required: true
+        type: string
+      release_tag:
+        description: "GitHub Release tag to create or update (e.g. v1.0.0)"
+        required: true
+        type: string
+        default: "v1.0.0"
+      release_title:
+        description: "Optional GitHub Release title (defaults to release_tag)"
+        required: false
+        type: string
+        default: ""
+      model_filename:
+        description: "Output bundle filename attached to the Release"
+        required: false
+        type: string
+        default: "model_bundle.joblib"
+      copies:
+        description: "Augmented copies per clean frame (classes 1+)"
+        required: false
+        type: string
+        default: "6"
+      class0_copies:
+        description: "Augmented copies per clean frame for minority Class 0"
+        required: false
+        type: string
+        default: "64"
+      min_per_class:
+        description: "Minimum augmented frames per class (0 disables floor)"
+        required: false
+        type: string
+        default: "10000"
+      helper_classes:
+        description: "Space-separated class IDs routed to the Digit01 Stage-2 specialist"
+        required: false
+        type: string
+        default: "0 1"
+      exclude_test_tracks:
+        description: "Hold out track_id % 4 == 3 during fitting and log unseen-track metrics"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  train-and-release:
+    name: Clean, Augment, Train & Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure 4 GB swap safety net
+        run: |
+          if [ ! -f /swapfile ]; then
+            sudo fallocate -l 4G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile || true
+          fi
+          free -h
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+
+      - name: Install dependencies & gdown
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt gdown
+
+      - name: Download & extract dataset archive from Google Drive
+        env:
+          GDRIVE_URL: ${{ inputs.gdrive_url }}
+        run: |
+          python - <<'PY'
+          import os, shutil, subprocess, sys, zipfile
+          from pathlib import Path
+
+          url = os.environ["GDRIVE_URL"].strip()
+          if not url:
+              raise ValueError("gdrive_url input is empty.")
+
+          zip_path = Path("/tmp/dataset.zip")
+          raw_dir = Path("/tmp/raw_dataset")
+          if zip_path.exists():
+              zip_path.unlink()
+          if raw_dir.exists():
+              shutil.rmtree(raw_dir)
+          raw_dir.mkdir(parents=True, exist_ok=True)
+
+          subprocess.run(["gdown", "--fuzzy", url, "-O", str(zip_path)], check=True)
+          if not zipfile.is_zipfile(zip_path):
+              raise RuntimeError(
+                  "Downloaded file is not a valid .zip archive. "
+                  "Ensure the Google Drive link points directly to a shared .zip file "
+                  "(not a folder) with 'Anyone with the link' access enabled."
+              )
+
+          base = raw_dir.resolve()
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              for member in zf.infolist():
+                  name = member.filename
+                  if not name or name.startswith("/") or "__MACOSX" in name.split("/"):
+                      continue
+                  target = (base / name).resolve()
+                  if not str(target).startswith(str(base)):
+                      raise RuntimeError(f"Unsafe zip path detected: {name}")
+                  if member.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with zf.open(member) as src, open(target, "wb") as dst:
+                          shutil.copyfileobj(src, dst)
+
+          zip_path.unlink()
+          print(f"Unzipped dataset into {raw_dir}")
+          PY
+
+      - name: Clean, augment, cache & train model bundle
+        env:
+          MODEL_FILENAME: ${{ inputs.model_filename }}
+          COPIES: ${{ inputs.copies }}
+          CLASS0_COPIES: ${{ inputs.class0_copies }}
+          MIN_PER_CLASS: ${{ inputs.min_per_class }}
+          HELPER_CLASSES: ${{ inputs.helper_classes }}
+          EXCLUDE_TEST_TRACKS: ${{ inputs.exclude_test_tracks }}
+        run: |
+          mkdir -p dist
+          python - <<'PY'
+          import os, subprocess, sys
+
+          cmd = [
+              sys.executable,
+              "scripts/train_from_raw.py",
+              "--raw-dir", "/tmp/raw_dataset",
+              "--work-dir", "/tmp/train_work",
+              "--output", f"dist/{os.environ['MODEL_FILENAME'].strip() or 'model_bundle.joblib'}",
+              "--workers", "4",
+              "--copies", os.environ["COPIES"].strip(),
+              "--class0-copies", os.environ["CLASS0_COPIES"].strip(),
+              "--min-per-class", os.environ["MIN_PER_CLASS"].strip(),
+              "--helper-classes", *os.environ["HELPER_CLASSES"].split(),
+              "--cleanup-intermediate",
+              "--summary-out", "/tmp/release_notes.md",
+          ]
+          if os.environ.get("EXCLUDE_TEST_TRACKS", "").lower() == "true":
+              cmd.append("--exclude-test-tracks")
+          subprocess.run(cmd, check=True)
+          PY
+
+      - name: Upload model artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trained-model-bundle
+          path: dist/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_TITLE: ${{ inputs.release_title }}
+          MODEL_FILENAME: ${{ inputs.model_filename }}
+        run: |
+          TAG="${RELEASE_TAG}"
+          TITLE="${RELEASE_TITLE:-$TAG}"
+          ASSET="dist/${MODEL_FILENAME}"
+          SHA="${ASSET}.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" "$SHA" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/release_notes.md
+          else
+            gh release create "$TAG" "$ASSET" "$SHA" --title "$TITLE" --notes-file /tmp/release_notes.md
+          fi
