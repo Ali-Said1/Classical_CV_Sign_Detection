@@ -151,7 +151,12 @@ $$u = (1-\alpha)\,r + \alpha \quad\Longrightarrow\quad r_{\text{lin}} = \frac{u-
 
 Naive inversion clips dark digit strokes ($u < \alpha$) to zero. We use a C1-continuous smooth-toe (value and slope match at $u_0 = \alpha + t$):
 
-$$y(u)=\begin{cases}\dfrac{u-\alpha}{1-\alpha}, & u\ge u_0\\[2mm] y_0\left(\dfrac{u}{u_0}\right)^{p}, & u<u_0\end{cases}$$
+$$
+y(u) = \begin{cases}
+\dfrac{u - \alpha}{1 - \alpha}, & u \ge u_0 \\
+y_0 \left(\dfrac{u}{u_0}\right)^{p}, & u < u_0
+\end{cases}
+$$
 
 Lightness is then lifted with an anchored iterative gamma in **CIE LAB L\***:
 
@@ -224,7 +229,12 @@ $$P_{S1}(c) \propto \left(P_{\mathrm{HGB}}(c)^{1/T}\right)^{0.40} \cdot P_{\math
 
 When the Stage 1 winner is in $H = \{0, 1\}$, a second model trained only on `digit01` + `digit01_w2` (`60%` HGB + `40%` LR) re-splits the probability mass $M = \sum_{c \in H} P_{S1}(c)$ without altering classes `2..6`:
 
-$$M = \sum_{c \in H} P_{S1}(c), \qquad P_{\mathrm{final}}(c) = \begin{cases} M \cdot P_{\mathrm{help}}(c), & c \in H \\ P_{S1}(c), & c \notin H \end{cases}$$
+$$
+M = \sum_{c \in H} P_{S1}(c), \qquad P_{\mathrm{final}}(c) = \begin{cases}
+M \cdot P_{\mathrm{help}}(c), & c \in H \\
+P_{S1}(c), & c \notin H
+\end{cases}
+$$
 
 ### Dual-view fusion (prediction only)
 
