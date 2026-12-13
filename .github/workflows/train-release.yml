@@ -87,12 +87,15 @@ jobs:
           GDRIVE_URL: ${{ inputs.gdrive_url }}
         run: |
           python - <<'PY'
-          import os, shutil, subprocess, sys, zipfile
+          import os, re, shutil, subprocess, sys, zipfile
           from pathlib import Path
 
           url = os.environ["GDRIVE_URL"].strip()
           if not url:
               raise ValueError("gdrive_url input is empty.")
+
+          m = re.search(r"/file/d/([a-zA-Z0-9_-]+)|[?&]id=([a-zA-Z0-9_-]+)", url)
+          target = (m.group(1) or m.group(2)) if m else url
 
           zip_path = Path("/tmp/dataset.zip")
           raw_dir = Path("/tmp/raw_dataset")
@@ -102,7 +105,7 @@ jobs:
               shutil.rmtree(raw_dir)
           raw_dir.mkdir(parents=True, exist_ok=True)
 
-          subprocess.run(["gdown", "--fuzzy", url, "-O", str(zip_path)], check=True)
+          subprocess.run(["gdown", target, "-O", str(zip_path)], check=True)
           if not zipfile.is_zipfile(zip_path):
               raise RuntimeError(
                   "Downloaded file is not a valid .zip archive. "
